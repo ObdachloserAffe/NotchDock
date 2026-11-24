@@ -1,0 +1,68 @@
+#pragma once
+
+#include <windows.h>
+#include <string>
+#include <memory>
+
+namespace glass { class WindowBackdrop; }
+
+struct Appearance {
+    enum class Shape { Island, Notch };
+    enum class Theme { Black, Graphite, Rose, Lavender, Peach, Sakura };
+    enum class Visualizer { Pixels, Bars };
+    enum class MusicBackground { Album, Plain };
+    enum class Surface { Solid, Glass };
+    Shape shape{Shape::Notch};
+    Theme theme{Theme::Black};
+    Visualizer visualizer{Visualizer::Pixels};
+    MusicBackground musicBackground{MusicBackground::Plain};
+    Surface surface{Surface::Solid};
+    bool maximizeBehindDock{};
+    bool gameStrip{};
+    unsigned backgroundColor() const;
+    unsigned edgeColor() const;
+    unsigned accentColor() const;
+};
+
+unsigned mixColor(unsigned base, unsigned accent, unsigned amount);
+void setPerPixelSurface(HWND window, bool glass);
+
+class Settings {
+public:
+    Settings();
+    ~Settings();
+    void load();
+    void open(HINSTANCE instance, HWND owner, UINT changed);
+    void close();
+    void registerShortcuts(HWND window);
+    void unregisterShortcuts();
+    bool matchesShortcut(int action, WPARAM id) const {
+        return editing < 0 && shortcuts[action].registered && shortcuts[action].id == id;
+    }
+    bool showClock() const { return clockEnabled; }
+    const Appearance& appearance() const { return values; }
+
+private:
+    static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM wp, LPARAM lp);
+    LRESULT handle(UINT message, WPARAM wp, LPARAM lp);
+    void paint();
+    void pick(int x, int y);
+    void shapeWindow();
+    void save() const;
+    int selected(int row) const;
+    int px(int value) const;
+    void assignShortcut(int action, UINT modifiers, UINT key);
+    std::wstring shortcutLabel(int action) const;
+    struct Shortcut { UINT modifiers, key; int id; bool registered{}; };
+    Shortcut shortcuts[2]{{MOD_CONTROL | MOD_ALT, 'N', 1}, {MOD_CONTROL | MOD_ALT, 'M', 2}};
+    HWND hotkeyWindow{};
+    int section{};
+    int editing{-1};
+    bool clockEnabled{};
+    std::wstring feedback;
+    HWND window{};
+    HWND owner{};
+    UINT changed{};
+    Appearance values;
+    std::unique_ptr<glass::WindowBackdrop> liveGlass;
+};

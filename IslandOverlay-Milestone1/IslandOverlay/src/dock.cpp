@@ -1,0 +1,1284 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+
+#include "dock.h"
+#include "palette.h"
+#include "settings.h"
+#include "glass.h"
+#include "glass_backdrop.h"
+
+#include <d2d1.h>
+#include <dwrite.h>
+#include <dwmapi.h>
+#include <appmodel.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <wincodec.h>
+#include <windowsx.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cwchar>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+constexpr UINT refreshMessage = WM_APP + 1;
+constexpr UINT networkMessage = WM_APP + 2;
+constexpr UINT dismissMenuMessage = WM_APP + 3;
+constexpr UINT_PTR clockTimer = 1;
+constexpr UINT_PTR menuTimer = 2;
+constexpr float dockHeight = 48;
+constexpr float iconSize = 22;
+constexpr float appWidth = 33;
+constexpr float arrowWidth = 21;
+constexpr float padding = 6;
+constexpr float shoulderWidth = 17;
+constexpr size_t recentLimit = 12;
+constexpr wchar_t nativeTaskbarClass[] = L"Shell_TrayWnd";
+constexpr wchar_t storeFamily[] = L"Microsoft.WindowsStore_8wekyb3d8bbwe";
+
+enum class Network { Offline, Ethernet, Wifi };
+
+Network networkStatus() {
+    MIB_IF_TABLE2* interfaces{};
+    if (GetIfTable2(&interfaces) != NO_ERROR) return Network::Offline;
+    MIB_IPFORWARD_TABLE2* routes{};
+    GetIpForwardTable2(AF_UNSPEC, &routes);
+    auto best = std::numeric_limits<uint64_t>::max();
+    Network result = Network::Offline;
+    for (ULONG i = 0; i < interfaces->NumEntries; ++i) {
+        const auto& adapter = interfaces->Table[i];
+        if (adapter.OperStatus != IfOperStatusUp ||
+            !adapter.InterfaceAndOperStatusFlags.HardwareInterface ||
+            adapter.InterfaceAndOperStatusFlags.NotMediaConnected) continue;
+        const bool wifi = adapter.Type == IF_TYPE_IEEE80211;
+        if (!wifi && adapter.Type != IF_TYPE_ETHERNET_CSMACD) continue;
+
+        // Prefer the lowest-metric physical default route; a LAN without a gateway
+        // is still a local connection. Break ties in favor of Ethernet.
+        uint64_t priority = (uint64_t{1} << 40) + wifi;
+        for (ULONG j = 0; routes && j < routes->NumEntries; ++j) {
+            const auto& route = routes->Table[j];
+            if (route.InterfaceLuid.Value != adapter.InterfaceLuid.Value ||
+                route.DestinationPrefix.PrefixLength != 0) continue;
+            MIB_IPINTERFACE_ROW ip{};
+            InitializeIpInterfaceEntry(&ip);
+            ip.InterfaceLuid = adapter.InterfaceLuid;
+            ip.Family = route.DestinationPrefix.Prefix.si_family;
+            const auto metric = GetIpInterfaceEntry(&ip) == NO_ERROR ? ip.Metric : 0;
+            priority = std::min(priority, 2 * (static_cast<uint64_t>(route.Metric) + metric) + wifi);
+        }
+        if (priority < best) {
+            best = priority;
+            result = wifi ? Network::Wifi : Network::Ethernet;
+        }
+    }
+    if (routes) FreeMibTable(routes);
+    FreeMibTable(interfaces);
+    return result;
+}
+
+bool isStoreWindow(HWND window, std::wstring_view title) {
+    if (title == L"Microsoft Store") return true;
+    DWORD pid{};
+    GetWindowThreadProcessId(window, &pid);
+    const HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    if (!process) return false;
+    wchar_t family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1]{};
+    UINT32 length = ARRAYSIZE(family);
+    const LONG result = GetPackageFamilyName(process, &length, family);
+    CloseHandle(process);
+    return result == ERROR_SUCCESS && std::wstring_view(family) == storeFamily;
+}
+
+void showNativeTaskbar(HWND expected) {
+    if (expected && expected == FindWindowW(nativeTaskbarClass, nullptr)) {
+        ShowWindowAsync(expected, SW_SHOWNOACTIVATE);
+    }
+}
+
+void restoreWorkArea(RECT original, const RECT& extended) {
+    if (EqualRect(&original, &extended)) return;
+    const POINT point{extended.left, extended.top};
+    MONITORINFO info{sizeof(info)};
+    if (GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONULL), &info) &&
+        EqualRect(&info.rcWork, &extended)) {
+        SystemParametersInfoW(SPI_SETWORKAREA, 0, &original, SPIF_SENDCHANGE);
+    }
+}
+
+void setTrayState(HWND taskbar, LPARAM state) {
+    if (!taskbar || taskbar != FindWindowW(nativeTaskbarClass, nullptr)) return;
+    APPBARDATA data{sizeof(data)};
+    data.hWnd = taskbar;
+    data.lParam = state;
+    SHAppBarMessage(ABM_SETSTATE, &data);
+}
+
+LPARAM trayState() {
+    APPBARDATA data{sizeof(data)};
+    return static_cast<LPARAM>(SHAppBarMessage(ABM_GETSTATE, &data));
+}
+
+int iconWidth(HICON icon) {
+    ICONINFO info{};
+    if (!icon || !GetIconInfo(icon, &info)) return 0;
+    BITMAP bitmap{};
+    const int bytes = GetObjectW(info.hbmColor ? info.hbmColor : info.hbmMask,
+                                 sizeof(bitmap), &bitmap);
+    if (info.hbmColor) DeleteObject(info.hbmColor);
+    if (info.hbmMask) DeleteObject(info.hbmMask);
+    return bytes ? bitmap.bmWidth : 0;
+}
+
+bool isForeground(HWND window) {
+    const HWND foreground = GetForegroundWindow();
+    return foreground && (foreground == window || GetAncestor(foreground, GA_ROOTOWNER) == window);
+}
+
+void shortcut(WORD key = 0) {
+    INPUT inputs[4]{};
+    UINT count{};
+    const auto add = [&](WORD code, DWORD flags) {
+        auto& input = inputs[count++];
+        input.type = INPUT_KEYBOARD;
+        input.ki.wVk = code;
+        input.ki.dwFlags = flags;
+    };
+    add(VK_LWIN, 0);
+    if (key) {
+        add(key, 0);
+        add(key, KEYEVENTF_KEYUP);
+    }
+    add(VK_LWIN, KEYEVENTF_KEYUP);
+    if (SendInput(count, inputs, sizeof(INPUT)) != count) {
+        OutputDebugStringW(L"IslandOverlay dock: shell shortcut was blocked.\n");
+    }
+}
+}
+
+struct Dock::State {
+    struct App {
+        HWND window{};
+        std::wstring title;
+        std::wstring launcher;
+        ComPtr<ID2D1Bitmap> icon;
+        bool triedIcon{};
+        bool store{};
+        bool packaged{};
+    };
+    enum class Action { Start, App, Recent, Back, Forward, Expand, Settings, Network, Clock };
+    struct Button {
+        D2D1_RECT_F box;
+        Action action;
+        HWND target{};
+        size_t appIndex{};
+        std::wstring launcher;
+    };
+
+    HWND window{};
+    HWND contextWindow{};
+    HWND contextTarget{};
+    DWORD contextProcess{};
+    std::wstring contextTitle;
+    HWND nativeTaskbar{};
+    HANDLE restored{};
+    static inline State* listening{};
+    std::array<HWINEVENTHOOK, 3> hooks{};
+    HANDLE interfaceEvents{};
+    HANDLE routeEvents{};
+    Network network{Network::Offline};
+    Appearance appearance;
+    std::vector<App> apps;
+    std::vector<App> recent;
+    std::vector<size_t> closed;
+    std::vector<Button> buttons;
+    size_t first{};
+    size_t visible{};
+    size_t itemCount{};
+    UINT dpi = 96;
+    bool pending{};
+    bool expanded{};
+    int hovered = -1;
+    std::optional<Button> pressed;
+    RECT bounds{};
+    RECT originalWorkArea{};
+    RECT extendedWorkArea{};
+    bool workAreaExtended{};
+    LPARAM originalTrayState{};
+    HANDLE workAreaRecovery{};
+    wchar_t time[64]{};
+    wchar_t date[64]{};
+    ComPtr<ID2D1Factory> factory;
+    ComPtr<IDWriteFactory> textFactory;
+    ComPtr<IDWriteTextFormat> format;
+    ComPtr<IDWriteTextFormat> dateFormat;
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<ID2D1RenderTarget> target;
+    ComPtr<ID2D1HwndRenderTarget> solidTarget;
+    ComPtr<IWICBitmap> glassBitmap;
+    glass::WindowBackdrop liveGlass;
+    ComPtr<ID2D1SolidColorBrush> brush;
+
+    static bool switchable(HWND candidate) {
+        if (!IsWindowVisible(candidate) || candidate == GetShellWindow()) return false;
+        const auto style = GetWindowLongPtrW(candidate, GWL_EXSTYLE);
+        if (style & WS_EX_TOOLWINDOW) return false;
+        if (!(style & WS_EX_APPWINDOW) && GetWindow(candidate, GW_OWNER)) return false;
+        DWORD cloaked{};
+        return FAILED(DwmGetWindowAttribute(candidate, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) ||
+            !cloaked;
+    }
+
+    static BOOL CALLBACK collect(HWND candidate, LPARAM value) {
+        if (!switchable(candidate)) return TRUE;
+        wchar_t title[256]{};
+        if (!GetWindowTextW(candidate, title, ARRAYSIZE(title))) return TRUE;
+        App app;
+        app.window = candidate;
+        app.title = title;
+        reinterpret_cast<State*>(value)->apps.push_back(std::move(app));
+        return TRUE;
+    }
+
+    static void resolveLauncher(App& app) {
+        if (isStoreWindow(app.window, app.title)) {
+            app.store = true;
+            app.packaged = true;
+            app.launcher = L"Microsoft.WindowsStore_8wekyb3d8bbwe!App";
+            return;
+        }
+        DWORD pid{};
+        GetWindowThreadProcessId(app.window, &pid);
+        const HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+        if (!process) return;
+        wchar_t name[1024]{};
+        UINT32 size = ARRAYSIZE(name);
+        if (GetApplicationUserModelId(process, &size, name) == ERROR_SUCCESS) {
+            app.packaged = true;
+            app.launcher = name;
+        } else {
+            wchar_t path[32768]{};
+            DWORD length = ARRAYSIZE(path);
+            if (QueryFullProcessImageNameW(process, 0, path, &length)) {
+                const std::wstring_view full(path, length);
+                const auto filename = full.substr(full.find_last_of(L"\\/") + 1);
+                if (_wcsicmp(filename.data(), L"ApplicationFrameHost.exe") != 0) {
+                    app.launcher.assign(full);
+                }
+            }
+        }
+        CloseHandle(process);
+    }
+
+    static bool sameProgram(const App& left, const App& right) {
+        return !left.launcher.empty() && !right.launcher.empty() && left.packaged == right.packaged &&
+            _wcsicmp(left.launcher.c_str(), right.launcher.c_str()) == 0;
+    }
+
+    void remember(const App& app) {
+        if (app.launcher.empty()) return;
+        std::erase_if(recent, [&](const auto& old) { return sameProgram(app, old); });
+        App entry;
+        entry.title = app.title;
+        entry.launcher = app.launcher;
+        entry.store = app.store;
+        entry.packaged = app.packaged;
+        recent.insert(recent.begin(), std::move(entry));
+        if (recent.size() > recentLimit) recent.pop_back();
+    }
+
+    void queueRefresh() {
+        if (!pending) pending = PostMessageW(window, refreshMessage, 0, 0) != FALSE;
+    }
+
+    static void CALLBACK event(HWINEVENTHOOK, DWORD code, HWND source, LONG object, LONG child,
+                               DWORD, DWORD) {
+        if (!listening || !source) return;
+        if (code == EVENT_SYSTEM_FOREGROUND) {
+            PostMessageW(listening->window, dismissMenuMessage, 0, 0);
+        }
+        if (code == EVENT_SYSTEM_FOREGROUND ||
+            (object == OBJID_WINDOW && child == CHILDID_SELF &&
+             !(GetWindowLongPtrW(source, GWL_STYLE) & WS_CHILD))) {
+            listening->queueRefresh();
+        }
+    }
+
+    bool initialize() {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())) ||
+            FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(wic.GetAddressOf()))) ||
+            FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                reinterpret_cast<IUnknown**>(textFactory.GetAddressOf()))) ||
+            FAILED(textFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12, L"",
+                format.GetAddressOf())) ||
+            FAILED(textFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 9, L"",
+                dateFormat.GetAddressOf()))) return false;
+        dateFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        dateFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        ComPtr<IDWriteInlineObject> ellipsis;
+        const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        return SUCCEEDED(format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) &&
+            SUCCEEDED(format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)) &&
+            SUCCEEDED(textFactory->CreateEllipsisTrimmingSign(format.Get(), ellipsis.GetAddressOf())) &&
+            SUCCEEDED(format->SetTrimming(&trimming, ellipsis.Get()));
+    }
+
+    bool listen() {
+        listening = this;
+        constexpr DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        hooks = {
+            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, event, 0, 0, flags),
+            SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, nullptr, event, 0, 0, flags),
+            SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr, event, 0, 0, flags)
+        };
+        return std::ranges::all_of(hooks, [](auto hook) { return hook != nullptr; });
+    }
+
+    static void WINAPI interfaceChanged(PVOID context, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) {
+        PostMessageW(static_cast<HWND>(context), networkMessage, 0, 0);
+    }
+
+    static void WINAPI routeChanged(PVOID context, PMIB_IPFORWARD_ROW2, MIB_NOTIFICATION_TYPE) {
+        PostMessageW(static_cast<HWND>(context), networkMessage, 0, 0);
+    }
+
+    void watchNetwork() {
+        NotifyIpInterfaceChange(AF_UNSPEC, interfaceChanged, window, FALSE, &interfaceEvents);
+        NotifyRouteChange2(AF_UNSPEC, routeChanged, window, FALSE, &routeEvents);
+        network = networkStatus();
+    }
+
+    int pixels(float dips) const { return MulDiv(static_cast<int>(dips), static_cast<int>(dpi), 96); }
+
+    void shapeWindow(int width, int height) {
+        const int shoulder = pixels(shoulderWidth);
+        const int radius = pixels(12);
+        const HDC dc = CreateCompatibleDC(nullptr);
+        if (!dc) return;
+        BeginPath(dc);
+        MoveToEx(dc, shoulder + radius, 0, nullptr);
+        LineTo(dc, width - shoulder - radius, 0);
+        const POINT right[]{
+            {width - shoulder - radius / 2, 0}, {width - shoulder, radius / 2},
+            {width - shoulder, radius}
+        };
+        PolyBezierTo(dc, right, ARRAYSIZE(right));
+        LineTo(dc, width - shoulder, height - shoulder);
+        const POINT rightShoulder[]{
+            {width - shoulder, height - shoulder / 3}, {width - shoulder / 3, height},
+            {width, height}
+        };
+        PolyBezierTo(dc, rightShoulder, ARRAYSIZE(rightShoulder));
+        LineTo(dc, 0, height);
+        const POINT leftShoulder[]{
+            {shoulder / 3, height}, {shoulder, height - shoulder / 3},
+            {shoulder, height - shoulder}
+        };
+        PolyBezierTo(dc, leftShoulder, ARRAYSIZE(leftShoulder));
+        LineTo(dc, shoulder, radius);
+        const POINT left[]{
+            {shoulder, radius / 2}, {shoulder + radius / 2, 0}, {shoulder + radius, 0}
+        };
+        PolyBezierTo(dc, left, ARRAYSIZE(left));
+        CloseFigure(dc);
+        EndPath(dc);
+        const HRGN region = PathToRegion(dc);
+        DeleteDC(dc);
+        if (region && !SetWindowRgn(window, region, TRUE)) DeleteObject(region);
+    }
+
+    void layout() {
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor)) return;
+        const auto& screen = monitor.rcMonitor;
+        const UINT current = GetDpiForWindow(window);
+        if (current && current != dpi) {
+            dpi = current;
+            resetTarget();
+        }
+        const int available = MulDiv(screen.right - screen.left, 96, static_cast<int>(dpi));
+        closed.clear();
+        if (expanded) {
+            for (size_t i = 0; i < recent.size(); ++i) {
+                if (std::ranges::none_of(apps, [&](const auto& app) { return sameProgram(app, recent[i]); })) {
+                    closed.push_back(i);
+                }
+            }
+        }
+        itemCount = apps.size() + closed.size();
+        const int fixed = static_cast<int>(32 + 5 + 26 + 8 + 31 + 26 + 63 + 2 * (padding + shoulderWidth));
+        const int plainSlots = std::max(1, (available - fixed) / static_cast<int>(appWidth));
+        const bool overflow = itemCount > static_cast<size_t>(plainSlots);
+        const int slots = overflow
+            ? std::max(1, (available - fixed - 2 * static_cast<int>(arrowWidth)) / static_cast<int>(appWidth))
+            : plainSlots;
+        visible = std::min(itemCount, static_cast<size_t>(slots));
+        first = std::min(first, itemCount - visible);
+        buttons.clear();
+        float x = padding + shoulderWidth;
+        const auto add = [&](float width, Action action, HWND app = nullptr, size_t appIndex = 0,
+                             std::wstring_view launcher = {}) {
+            buttons.push_back({D2D1::RectF(x, padding, x + width, dockHeight - padding),
+                               action, app, appIndex, std::wstring(launcher)});
+            x += width;
+        };
+        add(32, Action::Start);
+        x += 5;
+        if (overflow) add(arrowWidth, Action::Back);
+        for (size_t i = first; i < first + visible; ++i) {
+            if (i < apps.size()) add(appWidth, Action::App, apps[i].window, i);
+            else {
+                const auto index = closed[i - apps.size()];
+                add(appWidth, Action::Recent, nullptr, index, recent[index].launcher);
+            }
+        }
+        if (overflow) add(arrowWidth, Action::Forward);
+        add(26, Action::Expand);
+        x += 8;
+        add(31, Action::Settings);
+        add(26, Action::Network);
+        add(63, Action::Clock);
+        const int width = pixels(x + padding + shoulderWidth);
+        const int height = pixels(dockHeight);
+        const int left = screen.left + (screen.right - screen.left - width) / 2;
+        const int top = screen.bottom - height;
+        const RECT next{left, top, left + width, top + height};
+        if (!EqualRect(&bounds, &next)) {
+            bounds = next;
+            SetWindowPos(window, HWND_TOPMOST, left, top, width, height, SWP_NOACTIVATE);
+            shapeWindow(width, height);
+        }
+    }
+
+    void refresh() {
+        if (nativeTaskbar) {
+            const HWND currentBar = FindWindowW(nativeTaskbarClass, nullptr);
+            if (currentBar == nativeTaskbar && IsWindowVisible(currentBar)) {
+                ShowWindowAsync(currentBar, SW_HIDE);
+            } else if (currentBar && currentBar != nativeTaskbar) {
+                restoreNativeTaskbar();
+                hideNativeTaskbar();
+            }
+        }
+        auto previous = std::move(apps);
+        apps.clear();
+        EnumWindows(collect, reinterpret_cast<LPARAM>(this));
+        // Keep existing buttons in place when z-order changes.
+        auto insertHere = apps.begin();
+        for (auto& old : previous) {
+            if (old.icon) {
+                const auto history = std::ranges::find_if(recent, [&](const auto& item) {
+                    return sameProgram(item, old);
+                });
+                if (history != recent.end() && !history->icon) {
+                    history->icon = old.icon;
+                    history->triedIcon = true;
+                }
+            }
+            const auto found = std::ranges::find(insertHere, apps.end(), old.window, &App::window);
+            if (found != apps.end()) {
+                found->icon = std::move(old.icon);
+                found->triedIcon = old.triedIcon;
+                found->store = old.store;
+                found->launcher = std::move(old.launcher);
+                found->packaged = old.packaged;
+                std::rotate(insertHere, found, found + 1);
+                ++insertHere;
+            }
+        }
+        for (auto it = apps.end(); it != insertHere;) {
+            auto& app = *--it;
+            resolveLauncher(app);
+            remember(app);
+        }
+        const HWND foreground = GetForegroundWindow();
+        const auto active = std::ranges::find(apps, foreground, &App::window);
+        if (active == apps.end() || !visible) {
+            lastActive = foreground;
+        } else if (lastActive != foreground) {
+            lastActive = foreground;
+            const auto index = static_cast<size_t>(active - apps.begin());
+            if (index < first || index >= first + visible) first = index;
+        }
+        layout();
+        POINT cursor{};
+        hovered = GetCursorPos(&cursor) && ScreenToClient(window, &cursor) ? hit(cursor.x, cursor.y) : -1;
+        InvalidateRect(window, nullptr, FALSE);
+    }
+
+    void updateClock() {
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &now, nullptr,
+                        time, ARRAYSIZE(time));
+        GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &now, nullptr,
+                        date, ARRAYSIZE(date), nullptr);
+        KillTimer(window, clockTimer);
+        SetTimer(window, clockTimer, 60000 - now.wSecond * 1000u - now.wMilliseconds, nullptr);
+        InvalidateRect(window, nullptr, FALSE);
+    }
+
+    bool hideNativeTaskbar() {
+        const HWND bar = FindWindowW(nativeTaskbarClass, nullptr);
+        if (!bar) return true;
+        originalTrayState = trayState();
+        MONITORINFO monitor{sizeof(monitor)};
+        RECT tray{};
+        originalWorkArea = extendedWorkArea = {};
+        if (GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONULL), &monitor) &&
+            GetWindowRect(bar, &tray)) {
+            originalWorkArea = extendedWorkArea = monitor.rcWork;
+            if (tray.bottom >= monitor.rcMonitor.bottom && tray.top == monitor.rcWork.bottom)
+                extendedWorkArea.bottom = monitor.rcMonitor.bottom;
+        }
+        SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
+        const HANDLE event = CreateEventW(&inheritable, TRUE, FALSE, nullptr);
+        if (!event) return false;
+        const HANDLE areaEvent = CreateEventW(&inheritable, TRUE, FALSE, nullptr);
+        if (!areaEvent) {
+            CloseHandle(event);
+            return false;
+        }
+        HANDLE parent{};
+        const HANDLE self = GetCurrentProcess();
+        if (!DuplicateHandle(self, self, self, &parent, SYNCHRONIZE, TRUE, 0)) {
+            CloseHandle(event);
+            CloseHandle(areaEvent);
+            return false;
+        }
+        wchar_t executable[32768]{};
+        const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+        std::wstring command = L"\"";
+        command += executable;
+        command += L"\" --recover-taskbar ";
+        command += std::to_wstring(reinterpret_cast<UINT_PTR>(parent)) + L" ";
+        command += std::to_wstring(reinterpret_cast<UINT_PTR>(event)) + L" ";
+        command += std::to_wstring(reinterpret_cast<UINT_PTR>(bar));
+        for (LONG edge : {originalWorkArea.left, originalWorkArea.top, originalWorkArea.right,
+                          originalWorkArea.bottom, extendedWorkArea.bottom}) {
+            command += L" " + std::to_wstring(edge);
+        }
+        command += L" " + std::to_wstring(originalTrayState);
+        command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(areaEvent));
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        const bool started = length > 0 && length < ARRAYSIZE(executable) &&
+            CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                           nullptr, nullptr, &startup, &process);
+        CloseHandle(parent);
+        if (!started) {
+            CloseHandle(event);
+            CloseHandle(areaEvent);
+            return false;
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        nativeTaskbar = bar;
+        restored = event;
+        workAreaRecovery = areaEvent;
+        ShowWindowAsync(bar, SW_HIDE);
+        syncWorkArea();
+        return true;
+    }
+
+    void syncWorkArea() {
+        if (!appearance.maximizeBehindDock) {
+            if (workAreaExtended) {
+                restoreWorkArea(originalWorkArea, extendedWorkArea);
+                setTrayState(nativeTaskbar, originalTrayState);
+                ShowWindowAsync(nativeTaskbar, SW_HIDE);
+                ResetEvent(workAreaRecovery);
+            }
+            workAreaExtended = false;
+        } else if (restored && !workAreaExtended && !EqualRect(&originalWorkArea, &extendedWorkArea)) {
+            const POINT point{originalWorkArea.left, originalWorkArea.top};
+            MONITORINFO monitor{sizeof(monitor)};
+            if (GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONULL), &monitor) &&
+                EqualRect(&monitor.rcWork, &originalWorkArea) && extendedWorkArea.bottom == monitor.rcMonitor.bottom) {
+                SetEvent(workAreaRecovery);
+                setTrayState(nativeTaskbar, originalTrayState | ABS_AUTOHIDE);
+                workAreaExtended = (trayState() & ABS_AUTOHIDE) != 0;
+                if (workAreaExtended) {
+                    ShowWindowAsync(nativeTaskbar, SW_HIDE);
+                    SystemParametersInfoW(SPI_SETWORKAREA, 0, &extendedWorkArea, SPIF_SENDCHANGE);
+                } else {
+                    ResetEvent(workAreaRecovery);
+                }
+            }
+        }
+    }
+
+    void restoreNativeTaskbar() {
+        if (workAreaExtended) {
+            restoreWorkArea(originalWorkArea, extendedWorkArea);
+            setTrayState(nativeTaskbar, originalTrayState);
+        }
+        workAreaExtended = false;
+        if (const auto event = std::exchange(workAreaRecovery, nullptr)) CloseHandle(event);
+        showNativeTaskbar(std::exchange(nativeTaskbar, nullptr));
+        if (const auto event = std::exchange(restored, nullptr)) {
+            SetEvent(event);
+            CloseHandle(event);
+        }
+    }
+
+    bool createTarget() {
+        if (target) return true;
+        RECT client{};
+        GetClientRect(window, &client);
+        if (client.right <= 0 || client.bottom <= 0) return false;
+        if (appearance.surface == Appearance::Surface::Glass) {
+            if (FAILED(wic->CreateBitmap(client.right, client.bottom, GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad, glassBitmap.ReleaseAndGetAddressOf()))) return false;
+            const auto properties = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            if (FAILED(factory->CreateWicBitmapRenderTarget(glassBitmap.Get(), properties,
+                target.GetAddressOf()))) return false;
+        } else {
+            if (FAILED(factory->CreateHwndRenderTarget(D2D1::RenderTargetProperties(),
+                D2D1::HwndRenderTargetProperties(window, D2D1::SizeU(client.right, client.bottom)),
+                solidTarget.ReleaseAndGetAddressOf()))) return false;
+            target = solidTarget;
+        }
+        if (SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(palette::foreground),
+                                                   brush.GetAddressOf()))) return true;
+        target.Reset();
+        return false;
+    }
+
+    ID2D1Bitmap* appIcon(App& app) {
+        if (app.triedIcon) return app.icon.Get();
+        app.triedIcon = true;
+        const int desired = pixels(iconSize);
+        if (app.store || (!app.window && !app.launcher.empty())) {
+            if (app.packaged) {
+                loadShellIcon(app, desired, L"shell:AppsFolder\\" + app.launcher);
+            } else {
+                loadShellIcon(app, desired, app.launcher);
+            }
+            return app.icon.Get();
+        }
+        HICON icon{};
+        int bestWidth{};
+        const auto consider = [&](HICON candidate) {
+            if (candidate == icon || bestWidth == desired) return;
+            const int width = iconWidth(candidate);
+            if (width > 0 && (!icon || (bestWidth < desired && width > bestWidth) ||
+                              (width >= desired && width < bestWidth))) {
+                icon = candidate;
+                bestWidth = width;
+            }
+        };
+        for (const auto kind : {ICON_SMALL2, ICON_BIG}) {
+            DWORD_PTR result{};
+            SendMessageTimeoutW(app.window, WM_GETICON, kind, dpi, SMTO_ABORTIFHUNG, 35, &result);
+            consider(reinterpret_cast<HICON>(result));
+            if (bestWidth == desired) break;
+        }
+        consider(reinterpret_cast<HICON>(GetClassLongPtrW(app.window, GCLP_HICONSM)));
+        consider(reinterpret_cast<HICON>(GetClassLongPtrW(app.window, GCLP_HICON)));
+        if (!icon) return nullptr;
+        ComPtr<IWICBitmap> source;
+        if (SUCCEEDED(wic->CreateBitmapFromHICON(icon, source.GetAddressOf()))) {
+            loadBitmap(app, source.Get(), desired);
+        }
+        return app.icon.Get();
+    }
+
+    void loadShellIcon(App& app, int size, const std::wstring& path) {
+        ComPtr<IShellItemImageFactory> image;
+        if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr,
+            IID_PPV_ARGS(image.GetAddressOf())))) return;
+        HBITMAP icon{};
+        if (FAILED(image->GetImage({size, size}, SIIGBF_ICONONLY | SIIGBF_INCACHEONLY, &icon))) return;
+        ComPtr<IWICBitmap> source;
+        const auto result = wic->CreateBitmapFromHBITMAP(icon, nullptr, WICBitmapUsePremultipliedAlpha,
+                                                        source.GetAddressOf());
+        DeleteObject(icon);
+        if (SUCCEEDED(result)) loadBitmap(app, source.Get(), size);
+    }
+
+    void loadBitmap(App& app, IWICBitmap* source, int desired) {
+        UINT width{}, height{};
+        if (FAILED(source->GetSize(&width, &height))) return;
+        ComPtr<IWICFormatConverter> converter;
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(wic->CreateFormatConverter(converter.GetAddressOf())) &&
+            SUCCEEDED(converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
+            SUCCEEDED(wic->CreateBitmapScaler(scaler.GetAddressOf())) &&
+            SUCCEEDED(scaler->Initialize(converter.Get(), desired, desired,
+                std::max(width, height) > static_cast<UINT>(desired)
+                    ? WICBitmapInterpolationModeFant : WICBitmapInterpolationModeCubic))) {
+            const auto properties = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                static_cast<float>(dpi), static_cast<float>(dpi));
+            target->CreateBitmapFromWicBitmap(scaler.Get(), &properties, app.icon.GetAddressOf());
+        }
+    }
+
+    void resetTarget() {
+        for (auto* group : {&apps, &recent}) {
+            for (auto& app : *group) {
+                app.icon.Reset();
+                app.triedIcon = false;
+            }
+        }
+        brush.Reset();
+        target.Reset();
+        solidTarget.Reset();
+        glassBitmap.Reset();
+    }
+
+    void drawText(std::wstring_view text, IDWriteTextFormat* style, D2D1_RECT_F box) {
+        target->DrawText(text.data(), static_cast<UINT32>(text.size()), style, box, brush.Get(),
+                         D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    void windowsMark(float x, float y, float tile) {
+        const float scale = static_cast<float>(dpi) / 96.0f;
+        const float size = std::round(tile * scale);
+        const float gap = std::max(1.0f, std::round(scale));
+        const float left = std::round(x * scale - size - gap / 2);
+        const float top = std::round(y * scale - size - gap / 2);
+        for (const float dy : {0.0f, size + gap}) {
+            for (const float dx : {0.0f, size + gap}) {
+                target->FillRectangle(D2D1::RectF((left + dx) / scale, (top + dy) / scale,
+                    (left + dx + size) / scale, (top + dy + size) / scale), brush.Get());
+            }
+        }
+    }
+
+    void storeGlyph(float x, float y) {
+        target->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(x - 7, y - 4, x + 7, y + 8), 1, 1), brush.Get(), 1.2f);
+        target->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(x - 3, y - 8, x + 3, y - 4), 2, 2), brush.Get(), 1.2f);
+        windowsMark(x, y + 2, 2);
+    }
+
+    void glyph(Action action, float x, float y) {
+        if (action == Action::Start) {
+            windowsMark(x, y, 7.5f);
+        } else if (action == Action::Settings) {
+            const float scale = static_cast<float>(dpi) / 96.0f;
+            const float centerX = std::round(x * scale);
+            const float centerY = std::round(y * scale);
+            const float halfWidth = std::round(8 * scale);
+            const float spacing = std::round(5 * scale);
+            const float trackHeight = std::round(2 * scale);
+            const float knobWidth = std::round(3 * scale);
+            const float knobHeight = std::round(4 * scale);
+            const float gap = std::round(scale);
+            const auto fill = [&](float left, float top, float right, float bottom) {
+                target->FillRectangle(D2D1::RectF(left / scale, top / scale,
+                                                  right / scale, bottom / scale), brush.Get());
+            };
+            for (int i = 0; i < 3; ++i) {
+                const float line = centerY + (static_cast<float>(i) - 1) * spacing;
+                const float trackTop = line - std::floor(trackHeight / 2);
+                const float knobTop = line - std::floor(knobHeight / 2);
+                const float knobLeft = centerX + (i == 1 ? 1 : -1) * std::round(3 * scale)
+                    - std::floor(knobWidth / 2);
+                fill(centerX - halfWidth, trackTop, knobLeft - gap, trackTop + trackHeight);
+                fill(knobLeft, knobTop, knobLeft + knobWidth, knobTop + knobHeight);
+                fill(knobLeft + knobWidth + gap, trackTop, centerX + halfWidth, trackTop + trackHeight);
+            }
+        } else {
+            const float direction = action == Action::Back || (action == Action::Expand && expanded)
+                ? -1.0f : 1.0f;
+            target->DrawLine({x - 2 * direction, y - 3}, {x + direction, y}, brush.Get(), 1.3f);
+            target->DrawLine({x + direction, y}, {x - 2 * direction, y + 3}, brush.Get(), 1.3f);
+        }
+    }
+
+    void networkGlyph(float x, float y) {
+        brush->SetColor(D2D1::ColorF(network == Network::Offline ? palette::secondary : palette::foreground));
+        if (network == Network::Ethernet) {
+            target->DrawRoundedRectangle(D2D1::RoundedRect(
+                {x - 7, y - 5, x + 7, y + 5}, 1.5f, 1.5f), brush.Get(), 1.25f);
+            target->DrawLine({x - 3, y + 5}, {x - 3, y + 2}, brush.Get(), 1.25f);
+            target->DrawLine({x - 3, y + 2}, {x + 3, y + 2}, brush.Get(), 1.25f);
+            target->DrawLine({x + 3, y + 2}, {x + 3, y + 5}, brush.Get(), 1.25f);
+            for (float pin : {-3.0f, 0.0f, 3.0f}) {
+                target->DrawLine({x + pin, y - 4}, {x + pin, y - 1}, brush.Get(), 1.0f);
+            }
+        } else if (network == Network::Wifi) {
+            for (int band = 0; band < 3; ++band) {
+                const float span = 7.0f - 2.1f * static_cast<float>(band);
+                const float top = y - 6.0f + 3.0f * static_cast<float>(band);
+                for (int segment = 0; segment < 6; ++segment) {
+                    const auto point = [&](int at) {
+                        const float t = static_cast<float>(at - 3) / 3;
+                        return D2D1::Point2F(x + t * span, top + 0.38f * span * t * t);
+                    };
+                    target->DrawLine(point(segment), point(segment + 1), brush.Get(), 1.25f);
+                }
+            }
+            target->FillEllipse(D2D1::Ellipse({x, y + 4.5f}, 1.2f, 1.2f), brush.Get());
+        } else {
+            target->DrawEllipse(D2D1::Ellipse({x, y}, 6.5f, 6.5f), brush.Get(), 1.25f);
+            target->DrawLine({x - 4.5f, y + 4.5f}, {x + 4.5f, y - 4.5f}, brush.Get(), 1.25f);
+        }
+    }
+
+    void presentGlass() {
+        RECT client{};
+        GetClientRect(window, &client);
+        const int width = client.right, height = client.bottom;
+        glass::Frame frame(width, height);
+        const WICRect area{0, 0, width, height};
+        if (!frame.pixels || FAILED(glassBitmap->CopyPixels(&area, width * 4, width * height * 4,
+            reinterpret_cast<BYTE*>(frame.pixels)))) return;
+        const HRGN shape = CreateRectRgn(0, 0, 0, 0);
+        const bool hasShape = shape && GetWindowRgn(window, shape) != ERROR;
+        const int edge = std::max(1, pixels(1.0f));
+        glass::Stop stops[5];
+        glass::surfaceStops(appearance.backgroundColor(), stops);
+        const bool hasBackdrop = liveGlass.ready(window);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                auto& color = frame.pixels[y * width + x];
+                if (hasShape && !PtInRegion(shape, x, y)) {
+                    color = 0;
+                    continue;
+                }
+                auto pane = glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
+                    width * 0.25f, static_cast<float>(height));
+                if (hasBackdrop) pane = glass::over(pane, liveGlass.sample(x, y, width, height));
+                if (hasShape && (!PtInRegion(shape, x - edge, y) || !PtInRegion(shape, x + edge, y) ||
+                                 !PtInRegion(shape, x, y - edge) || !PtInRegion(shape, x, y + edge))) {
+                    pane = glass::over(glass::pixel(glass::rimStops, static_cast<float>(x),
+                        static_cast<float>(y), width * 0.48f, static_cast<float>(height)), pane);
+                }
+                color = glass::over(color, pane);
+            }
+        }
+        if (shape) DeleteObject(shape);
+        frame.present(window);
+    }
+
+    void paint() {
+        PAINTSTRUCT paint{};
+        BeginPaint(window, &paint);
+        if (createTarget()) {
+            target->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
+            target->BeginDraw();
+            const auto base = appearance.backgroundColor();
+            const auto accent = appearance.accentColor();
+            const bool glassMode = appearance.surface == Appearance::Surface::Glass;
+            target->Clear(D2D1::ColorF(base, glassMode ? 0.0f : 1.0f));
+            format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            for (size_t i = 0; i < buttons.size(); ++i) {
+                const auto& button = buttons[i];
+                const bool active = button.target && isForeground(button.target);
+                const bool enabled = button.action != Action::Clock &&
+                    (button.action != Action::Back || first > 0) &&
+                    (button.action != Action::Forward || first + visible < itemCount);
+                auto box = button.box;
+                box.left += 2;
+                box.right -= 2;
+                if (enabled && (active || hovered == static_cast<int>(i) || button.action == Action::Expand ||
+                                button.action == Action::Recent)) {
+                    brush->SetColor(D2D1::ColorF(mixColor(base, accent,
+                        active ? 16 : hovered == static_cast<int>(i) ? 12 : 7)));
+                    target->FillRoundedRectangle(D2D1::RoundedRect(box, 8, 8), brush.Get());
+                }
+                const float x = (box.left + box.right) / 2;
+                const float y = dockHeight / 2;
+                brush->SetColor(D2D1::ColorF(enabled || button.action == Action::Clock
+                    ? palette::foreground : palette::muted));
+                if (button.action == Action::App || button.action == Action::Recent) {
+                    const bool historical = button.action == Action::Recent;
+                    auto& app = historical ? recent[button.appIndex] : apps[button.appIndex];
+                    if (auto* icon = appIcon(app)) {
+                        const float scale = static_cast<float>(dpi) / 96;
+                        const float size = static_cast<float>(pixels(iconSize));
+                        const float left = std::round(x * scale - size / 2);
+                        const float top = std::round(y * scale - size / 2);
+                        target->DrawBitmap(icon, D2D1::RectF(left / scale, top / scale,
+                            (left + size) / scale, (top + size) / scale), historical ? 0.68f : 1.0f,
+                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+                    } else if (app.store) {
+                        storeGlyph(x, y);
+                    } else {
+                        drawText(std::wstring_view(app.title).substr(0, 1), format.Get(), box);
+                    }
+                } else if (button.action == Action::Network) {
+                    networkGlyph(x, y);
+                } else if (button.action == Action::Clock) {
+                    drawText(time, format.Get(), D2D1::RectF(box.left, y - 15, box.right, y + 1));
+                    brush->SetColor(D2D1::ColorF(glassMode ? 0xDDDDDD : palette::secondary));
+                    drawText(date, dateFormat.Get(), D2D1::RectF(box.left, y + 1, box.right, y + 14));
+                } else {
+                    glyph(button.action, x, y);
+                }
+                if (active) {
+                    brush->SetColor(D2D1::ColorF(accent));
+                    target->FillRoundedRectangle(D2D1::RoundedRect(
+                        D2D1::RectF(x - 4, box.bottom + 1, x + 4, box.bottom + 3), 1, 1), brush.Get());
+                }
+            }
+            if (FAILED(target->EndDraw())) resetTarget();
+            else if (glassMode) presentGlass();
+        }
+        EndPaint(window, &paint);
+    }
+
+    int hit(int x, int y) const {
+        const float logicalX = static_cast<float>(x) * 96.0f / static_cast<float>(dpi);
+        const float logicalY = static_cast<float>(y) * 96.0f / static_cast<float>(dpi);
+        for (size_t i = 0; i < buttons.size(); ++i) {
+            const auto& box = buttons[i].box;
+            if (logicalX >= box.left && logicalX < box.right && logicalY >= box.top && logicalY < box.bottom) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+
+    void page(bool forward) {
+        if (forward && first + visible < itemCount) ++first;
+        if (!forward && first) --first;
+        layout();
+        InvalidateRect(window, nullptr, FALSE);
+    }
+
+    void appMenu(LPARAM position) {
+        dismissMenu();
+        POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+        const int index = hit(point.x, point.y);
+        if (index < 0) return;
+        const auto button = buttons[static_cast<size_t>(index)];
+        if (button.action != Action::App || !IsWindow(button.target)) return;
+
+        GetWindowThreadProcessId(button.target, &contextProcess);
+        if (!contextProcess || !ClientToScreen(window, &point)) return;
+        contextTarget = button.target;
+        contextTitle = apps[button.appIndex].title;
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY), &monitor)) return;
+        const int width = pixels(205);
+        const int height = pixels(65);
+        const int left = std::clamp<int>(point.x - width / 2, monitor.rcMonitor.left,
+            std::max<int>(monitor.rcMonitor.left, monitor.rcMonitor.right - width));
+        contextWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            L"IslandOverlay.DockMenu", contextTitle.c_str(), WS_POPUP,
+            left, bounds.top - height - pixels(2), width, height, window, nullptr,
+            reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(window, GWLP_HINSTANCE)), this);
+        if (!contextWindow) return;
+        if (auto region = CreateRoundRectRgn(0, 0, width, height, pixels(14), pixels(14))) {
+            if (!SetWindowRgn(contextWindow, region, FALSE)) DeleteObject(region);
+        }
+        ShowWindow(contextWindow, SW_SHOWNOACTIVATE);
+        SetTimer(window, menuTimer, 15000, nullptr);
+    }
+
+    void dismissMenu() {
+        KillTimer(window, menuTimer);
+        if (const auto menu = std::exchange(contextWindow, nullptr)) DestroyWindow(menu);
+    }
+
+    static LRESULT CALLBACK menuDispatch(HWND menu, UINT message, WPARAM wp, LPARAM lp) {
+        if (message == WM_NCCREATE) {
+            const auto* creation = reinterpret_cast<CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(menu, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(creation->lpCreateParams));
+        }
+        auto* self = reinterpret_cast<State*>(GetWindowLongPtrW(menu, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(menu, message, wp, lp);
+        switch (message) {
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(menu, &paint);
+            RECT rect{};
+            GetClientRect(menu, &rect);
+            const auto colorRef = [](unsigned color) {
+                return RGB((color >> 16) & 255, (color >> 8) & 255, color & 255);
+            };
+            const auto base = self->appearance.backgroundColor();
+            const auto accent = self->appearance.accentColor();
+            auto background = CreateSolidBrush(colorRef(mixColor(base, accent, 6)));
+            FillRect(dc, &rect, background);
+            DeleteObject(background);
+            SetBkMode(dc, TRANSPARENT);
+            const auto font = CreateFontW(-self->pixels(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            const auto old = font ? SelectObject(dc, font) : nullptr;
+            RECT text{self->pixels(12), self->pixels(7), rect.right - self->pixels(12), self->pixels(29)};
+            SetTextColor(dc, RGB(172, 172, 172));
+            DrawTextW(dc, self->contextTitle.c_str(), -1, &text,
+                      DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER | DT_NOPREFIX);
+            RECT action{self->pixels(6), self->pixels(30), rect.right - self->pixels(6),
+                        rect.bottom - self->pixels(6)};
+            auto actionBackground = CreateSolidBrush(colorRef(mixColor(base, accent, 16)));
+            FillRect(dc, &action, actionBackground);
+            DeleteObject(actionBackground);
+            action.left += self->pixels(6);
+            SetTextColor(dc, RGB(245, 245, 245));
+            DrawTextW(dc, L"Fenster schlie\u00DFen", -1, &action, DT_SINGLELINE | DT_VCENTER);
+            if (old) SelectObject(dc, old);
+            if (font) DeleteObject(font);
+            EndPaint(menu, &paint);
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            RECT box{};
+            GetClientRect(menu, &box);
+            const POINT click{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            box.left += self->pixels(6);
+            box.top = self->pixels(30);
+            box.right -= self->pixels(6);
+            box.bottom -= self->pixels(6);
+            if (PtInRect(&box, click)) {
+                const HWND target = self->contextTarget;
+                DWORD process{};
+                GetWindowThreadProcessId(target, &process);
+                self->dismissMenu();
+                if (process && process == self->contextProcess) PostMessageW(target, WM_CLOSE, 0, 0);
+            }
+            return 0;
+        }
+        default: return DefWindowProcW(menu, message, wp, lp);
+        }
+    }
+
+    void activate(const Button& button) {
+        switch (button.action) {
+        case Action::Start: shortcut(); break;
+        case Action::Settings: shortcut('A'); break;
+        case Action::Network:
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", L"ms-availablenetworks:",
+                    nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                ShellExecuteW(window, L"open", L"ms-settings:network-wifi", nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        case Action::Back: page(false); break;
+        case Action::Forward: page(true); break;
+        case Action::Expand:
+            expanded = !expanded;
+            layout();
+            if (expanded && !closed.empty() && first + visible <= apps.size()) {
+                first = apps.size() - visible + 1;
+                layout();
+            }
+            hovered = -1;
+            InvalidateRect(window, nullptr, FALSE);
+            break;
+        case Action::App:
+            if (IsWindow(button.target)) {
+                if (!IsIconic(button.target) && isForeground(button.target)) {
+                    ShowWindowAsync(button.target, SW_MINIMIZE);
+                    break;
+                }
+                if (IsIconic(button.target)) ShowWindowAsync(button.target, SW_RESTORE);
+                SetForegroundWindow(button.target);
+            }
+            break;
+        case Action::Recent: {
+            const auto& app = recent[button.appIndex];
+            const auto path = app.packaged ? L"shell:AppsFolder\\" + app.launcher : app.launcher;
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", path.c_str(),
+                    nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                OutputDebugStringW(L"IslandOverlay dock: recent app could not be opened.\n");
+            }
+            break;
+        }
+        case Action::Clock: break;
+        }
+    }
+
+    static LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+        if (message == WM_NCCREATE) {
+            const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lp);
+            auto* self = static_cast<State*>(create->lpCreateParams);
+            self->window = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        }
+        auto* self = reinterpret_cast<State*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(hwnd, message, wp, lp);
+        return self->handle(message, wp, lp);
+    }
+
+    LRESULT handle(UINT message, WPARAM wp, LPARAM lp) {
+        switch (message) {
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: paint(); return 0;
+        case WM_SIZE:
+            if (glassBitmap || (solidTarget && FAILED(solidTarget->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)))))) {
+                resetTarget();
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        case WM_MOUSEMOVE: {
+            const int current = hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (current != hovered) {
+                hovered = current;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, window, 0};
+            TrackMouseEvent(&tracking);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            pressed.reset();
+            hovered = -1;
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        case WM_LBUTTONDOWN: {
+            dismissMenu();
+            const int current = hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            pressed.reset();
+            if (current >= 0) pressed = buttons[static_cast<size_t>(current)];
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const int current = hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (const auto down = std::exchange(pressed, std::nullopt); current >= 0 && down) {
+                const auto button = buttons[static_cast<size_t>(current)];
+                if (button.action == down->action && button.target == down->target &&
+                    button.launcher == down->launcher) activate(button);
+            }
+            return 0;
+        }
+        case WM_RBUTTONUP:
+            appMenu(lp);
+            return 0;
+        case WM_MOUSEWHEEL: page(GET_WHEEL_DELTA_WPARAM(wp) < 0); return 0;
+        case WM_DPICHANGED:
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE: queueRefresh(); return 0;
+        case WM_TIMECHANGE: updateClock(); return 0;
+        case WM_TIMER:
+            if (wp == glass::WindowBackdrop::timer) liveGlass.tick(window);
+            if (wp == clockTimer) updateClock();
+            if (wp == menuTimer) dismissMenu();
+            return 0;
+        case refreshMessage: pending = false; refresh(); return 0;
+        case dismissMenuMessage: dismissMenu(); return 0;
+        case networkMessage: {
+            const auto updated = networkStatus();
+            if (updated != network) {
+                network = updated;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_DESTROY:
+            liveGlass.sync(window, false);
+            dismissMenu();
+            if (interfaceEvents) CancelMibChangeNotify2(interfaceEvents);
+            if (routeEvents) CancelMibChangeNotify2(routeEvents);
+            restoreNativeTaskbar();
+            if (listening == this) listening = nullptr;
+            for (const auto hook : hooks) if (hook) UnhookWinEvent(hook);
+            KillTimer(window, clockTimer);
+            return 0;
+        case WM_NCDESTROY: {
+            const auto saved = window;
+            window = nullptr;
+            return DefWindowProcW(saved, message, wp, lp);
+        }
+        default: return DefWindowProcW(window, message, wp, lp);
+        }
+    }
+
+    HWND lastActive{};
+};
+
+Dock::Dock() = default;
+Dock::~Dock() {
+    if (state && state->window) DestroyWindow(state->window);
+}
+
+void Dock::setAppearance(const Appearance& appearance) {
+    if (!state) return;
+    const bool modeChanged = state->appearance.surface != appearance.surface;
+    state->appearance = appearance;
+    state->syncWorkArea();
+    if (state->window) {
+        if (modeChanged) {
+            state->resetTarget();
+            setPerPixelSurface(state->window, appearance.surface == Appearance::Surface::Glass);
+            state->liveGlass.sync(state->window, appearance.surface == Appearance::Surface::Glass);
+        }
+        InvalidateRect(state->window, nullptr, FALSE);
+        if (modeChanged) UpdateWindow(state->window);
+    }
+    if (state->contextWindow) InvalidateRect(state->contextWindow, nullptr, FALSE);
+}
+
+bool Dock::open(HINSTANCE instance, HWND owner) {
+    state = std::make_unique<State>();
+    if (!state->initialize()) return false;
+    WNDCLASSW definition{};
+    definition.lpfnWndProc = State::dispatch;
+    definition.hInstance = instance;
+    definition.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    definition.lpszClassName = L"IslandOverlay.Dock";
+    if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    definition.lpfnWndProc = State::menuDispatch;
+    definition.lpszClassName = L"IslandOverlay.DockMenu";
+    if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    if (!CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"IslandOverlay.Dock",
+        L"NotchDock Taskleiste", WS_POPUP, 0, 0, 1, 1, owner, nullptr, instance, state.get())) return false;
+    if (!state->listen()) {
+        DestroyWindow(state->window);
+        return false;
+    }
+    state->refresh();
+    state->watchNetwork();
+    state->updateClock();
+    ShowWindow(state->window, SW_SHOWNOACTIVATE);
+    if (!state->hideNativeTaskbar()) {
+        OutputDebugStringW(L"IslandOverlay: could not start Windows taskbar recovery.\n");
+    }
+    state->layout();
+    return true;
+}
+
+bool Dock::runRecovery(const wchar_t* commandLine) {
+    constexpr std::wstring_view prefix = L"--recover-taskbar ";
+    if (!std::wstring_view(commandLine).starts_with(prefix)) return false;
+    unsigned long long parentValue{}, eventValue{}, barValue{};
+    RECT original{};
+    LONG extendedBottom{};
+    long long stateValue{};
+    unsigned long long areaEventValue{};
+    if (swscanf_s(commandLine + prefix.size(), L"%llu %llu %llu %ld %ld %ld %ld %ld %lld %llu",
+                  &parentValue, &eventValue, &barValue, &original.left, &original.top,
+                  &original.right, &original.bottom, &extendedBottom, &stateValue, &areaEventValue) == 10) {
+        const HANDLE parent = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(parentValue));
+        const HANDLE event = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(eventValue));
+        const HANDLE areaEvent = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(areaEventValue));
+        const HANDLE handles[]{event, parent};
+        if (WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+            RECT extended = original;
+            extended.bottom = extendedBottom;
+            const HWND bar = reinterpret_cast<HWND>(static_cast<UINT_PTR>(barValue));
+            if (WaitForSingleObject(areaEvent, 0) == WAIT_OBJECT_0) {
+                restoreWorkArea(original, extended);
+                setTrayState(bar, static_cast<LPARAM>(stateValue));
+            }
+            showNativeTaskbar(bar);
+        }
+        CloseHandle(event);
+        CloseHandle(areaEvent);
+        CloseHandle(parent);
+    }
+    return true;
+}

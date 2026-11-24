@@ -1,0 +1,569 @@
+#include "settings.h"
+#include "glass.h"
+#include "glass_backdrop.h"
+
+#include <windowsx.h>
+#include <algorithm>
+#include <array>
+#include <utility>
+
+namespace {
+constexpr wchar_t registry[] = L"Software\\IslandOverlay\\Appearance";
+constexpr wchar_t windowClass[] = L"IslandOverlay.Appearance";
+constexpr int width = 662;
+constexpr int height = 407;
+constexpr int contentLeft = 158;
+constexpr int closeLeft = width - 36;
+constexpr int sidebarTop = 53;
+constexpr int sidebarStep = 36;
+constexpr int rowHeight = 70;
+constexpr int firstRow = 49;
+struct Choice { PCWSTR label; int width; };
+struct Group { PCWSTR title, help; const Choice* choices; size_t count; };
+constexpr Choice shape[]{{L"Insel", 57}, {L"Notch", 64}};
+constexpr Choice themes[]{{L"Schwarz", 72}, {L"Graphit", 70}, {L"Ros\u00E9", 57},
+                          {L"Lavendel", 76}, {L"Pfirsich", 72}, {L"Sakura", 65}};
+constexpr Choice visualizers[]{{L"Pixel", 60}, {L"Balken", 66}};
+constexpr Choice backgrounds[]{{L"Albumfarben", 103}, {L"Schlicht", 74}};
+constexpr Choice surfaces[]{{L"Vollfarbe", 86}, {L"Glas", 60}};
+constexpr PCWSTR sections[]{L"Darstellung", L"Tastenk\u00FCrzel", L"Desktop-Uhr", L"System"};
+constexpr int systemSection = 3;
+constexpr int startupSwitchLeft = width - 68;
+constexpr int startupSwitchTop = 57;
+constexpr int startupSwitchWidth = 48;
+constexpr int startupSwitchHeight = 24;
+constexpr int maximizeSwitchTop = 130;
+constexpr int gameSwitchTop = 203;
+constexpr wchar_t startupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+// Preserve the existing Windows startup registration identity.
+constexpr wchar_t startupName[] = L"Komma";
+
+bool startsWithWindows() {
+    DWORD bytes{};
+    return RegGetValueW(HKEY_CURRENT_USER, startupKey, startupName, RRF_RT_REG_SZ,
+        nullptr, nullptr, &bytes) == ERROR_SUCCESS && bytes > sizeof(wchar_t);
+}
+
+LSTATUS setStartup(bool enabled) {
+    if (!enabled) {
+        const auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, startupKey, startupName);
+        return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : result;
+    }
+    wchar_t path[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    if (!length) return GetLastError();
+    if (length + 2 > 260) return ERROR_FILENAME_EXCED_RANGE;
+    const std::wstring command = L"\"" + std::wstring(path, length) + L"\"";
+    HKEY key{};
+    const auto opened = RegCreateKeyExW(HKEY_CURRENT_USER, startupKey, 0, nullptr, 0,
+        KEY_SET_VALUE, nullptr, &key, nullptr);
+    if (opened != ERROR_SUCCESS) return opened;
+    const auto result = RegSetValueExW(key, startupName, 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()),
+        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return result;
+}
+constexpr PCWSTR shortcutsKeys[]{L"NotchShortcut", L"MuteShortcut"};
+constexpr PCWSTR shortcutNames[]{L"Notch \u00F6ffnen und schlie\u00DFen", L"Mikrofon stumm- und einschalten"};
+constexpr UINT shortcutModifiers = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
+bool supportedKey(UINT key) {
+    return (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') ||
+           (key >= VK_F1 && key <= VK_F11);
+}
+constexpr Group groups[]{
+    {L"Form", L"Schwebende Insel oder b\u00FCndige Notch am oberen Bildschirmrand.", shape, ARRAYSIZE(shape)},
+    {L"Farbfl\u00E4che", L"Grundfarbe und Akzent f\u00FCr Notch, Einstellungen und Taskleiste.", themes, ARRAYSIZE(themes)},
+    {L"Visualizer", L"Anzeige neben dem Cover in der kompakten Ansicht.", visualizers, ARRAYSIZE(visualizers)},
+    {L"Musikhintergrund", L"Schlichte Fl\u00E4che oder weichgezeichnete Farben aus dem Albumcover.", backgrounds, ARRAYSIZE(backgrounds)},
+    {L"Oberfl\u00E4che", L"Deckende Farbfl\u00E4che oder durchscheinendes, get\u00F6ntes Glas.", surfaces, ARRAYSIZE(surfaces)}
+};
+
+struct Colors { unsigned background, edge, accent; };
+constexpr Colors palettes[]{{0x111111, 0x424242, 0xF5F5F5}, {0x27292C, 0x565B61, 0xE7EBEF},
+    {0x37272D, 0x8C596D, 0xF1AEC5}, {0x2D283C, 0x756490, 0xD5BEFF},
+    {0x3A2D25, 0x966C54, 0xFFC5A2}, {0x3A242D, 0x9A5268, 0xF6A1BC}};
+
+DWORD readValue(PCWSTR key, DWORD fallback, DWORD max) {
+    DWORD value{}, size = sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER, registry, key, RRF_RT_REG_DWORD, nullptr,
+        &value, &size) == ERROR_SUCCESS && value < max ? value : fallback;
+}
+}
+
+unsigned Appearance::backgroundColor() const { return palettes[static_cast<size_t>(theme)].background; }
+unsigned Appearance::edgeColor() const { return palettes[static_cast<size_t>(theme)].edge; }
+unsigned Appearance::accentColor() const { return palettes[static_cast<size_t>(theme)].accent; }
+
+unsigned mixColor(unsigned base, unsigned accent, unsigned amount) {
+    unsigned color{};
+    for (unsigned shift : {0u, 8u, 16u}) {
+        const unsigned from = (base >> shift) & 255;
+        const unsigned to = (accent >> shift) & 255;
+        color |= ((from * (100 - amount) + to * amount) / 100) << shift;
+    }
+    return color;
+}
+
+Settings::Settings() : liveGlass(std::make_unique<glass::WindowBackdrop>()) {}
+Settings::~Settings() { close(); }
+
+void setPerPixelSurface(HWND window, bool glass) {
+    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    const auto next = glass ? style | WS_EX_LAYERED : style & ~WS_EX_LAYERED;
+    if (style != next) SetWindowLongPtrW(window, GWL_EXSTYLE, next);
+}
+
+void Settings::load() {
+    values.shape = static_cast<Appearance::Shape>(readValue(L"Shape", 1, ARRAYSIZE(shape)));
+    values.theme = static_cast<Appearance::Theme>(readValue(L"Theme", 0, ARRAYSIZE(themes)));
+    values.visualizer = static_cast<Appearance::Visualizer>(readValue(L"Visualizer", 0, ARRAYSIZE(visualizers)));
+    values.musicBackground = static_cast<Appearance::MusicBackground>(
+        readValue(L"MusicBackground", 1, ARRAYSIZE(backgrounds)));
+    values.surface = static_cast<Appearance::Surface>(readValue(L"Surface", 0, ARRAYSIZE(surfaces)));
+    clockEnabled = readValue(L"DesktopClock", 0, 2) != 0;
+    values.maximizeBehindDock = readValue(L"MaximizeBehindDock", 0, 2) != 0;
+    values.gameStrip = readValue(L"GameStrip", 0, 2) != 0;
+    for (int i = 0; i < 2; ++i) {
+        const auto stored = readValue(shortcutsKeys[i], 0, 0x1000000);
+        const UINT modifiers = stored >> 16;
+        const UINT key = stored & 0xFFFF;
+        if (modifiers && !(modifiers & ~shortcutModifiers) && supportedKey(key)) {
+            shortcuts[i].modifiers = modifiers;
+            shortcuts[i].key = key;
+        }
+    }
+}
+
+void Settings::save() const {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, registry, 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS) return;
+    const auto put = [key](PCWSTR name, DWORD value) {
+        RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    };
+    put(L"Shape", static_cast<DWORD>(values.shape));
+    put(L"Theme", static_cast<DWORD>(values.theme));
+    put(L"Visualizer", static_cast<DWORD>(values.visualizer));
+    put(L"MusicBackground", static_cast<DWORD>(values.musicBackground));
+    put(L"Surface", static_cast<DWORD>(values.surface));
+    put(L"DesktopClock", clockEnabled ? 1 : 0);
+    put(L"MaximizeBehindDock", values.maximizeBehindDock ? 1 : 0);
+    put(L"GameStrip", values.gameStrip ? 1 : 0);
+    for (int i = 0; i < 2; ++i)
+        put(shortcutsKeys[i], (shortcuts[i].modifiers << 16) | shortcuts[i].key);
+    RegCloseKey(key);
+}
+
+void Settings::registerShortcuts(HWND target) {
+    hotkeyWindow = target;
+    for (auto& shortcut : shortcuts)
+        shortcut.registered = RegisterHotKey(target, shortcut.id, shortcut.modifiers | MOD_NOREPEAT,
+                                             shortcut.key) != FALSE;
+}
+
+void Settings::unregisterShortcuts() {
+    for (auto& shortcut : shortcuts) {
+        if (shortcut.registered) UnregisterHotKey(hotkeyWindow, shortcut.id);
+        shortcut.registered = false;
+    }
+    hotkeyWindow = nullptr;
+}
+
+void Settings::assignShortcut(int action, UINT modifiers, UINT key) {
+    if (!modifiers || !supportedKey(key)) {
+        feedback = L"Nimm Strg, Alt oder Umschalt mit A\u2013Z, 0\u20139 oder F1\u2013F11.";
+        return;
+    }
+    auto& shortcut = shortcuts[action];
+    if (shortcut.registered && shortcut.modifiers == modifiers && shortcut.key == key) {
+        editing = -1;
+        feedback.clear();
+        return;
+    }
+    const int id = shortcut.id < 20 ? shortcut.id + 20 : shortcut.id - 20;
+    if (!RegisterHotKey(hotkeyWindow, id, modifiers | MOD_NOREPEAT, key)) {
+        feedback = L"Dieses K\u00FCrzel ist belegt oder von Windows reserviert.";
+        return;
+    }
+    if (shortcut.registered) UnregisterHotKey(hotkeyWindow, shortcut.id);
+    shortcut = {modifiers, key, id, true};
+    editing = -1;
+    feedback.clear();
+    save();
+}
+
+std::wstring Settings::shortcutLabel(int action) const {
+    const auto& shortcut = shortcuts[action];
+    std::wstring label;
+    if (shortcut.modifiers & MOD_CONTROL) label += L"Strg + ";
+    if (shortcut.modifiers & MOD_ALT) label += L"Alt + ";
+    if (shortcut.modifiers & MOD_SHIFT) label += L"Umschalt + ";
+    if (shortcut.key >= VK_F1 && shortcut.key <= VK_F11)
+        label += L"F" + std::to_wstring(shortcut.key - VK_F1 + 1);
+    else label += static_cast<wchar_t>(shortcut.key);
+    if (!shortcut.registered) label += L" (belegt)";
+    return label;
+}
+
+int Settings::px(int value) const {
+    const UINT dpi = GetDpiForWindow(window);
+    return MulDiv(value, dpi ? dpi : 96, 96);
+}
+
+void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
+    if (!window) {
+        WNDCLASSW definition{};
+        definition.hInstance = instance;
+        definition.lpszClassName = windowClass;
+        definition.lpfnWndProc = dispatch;
+        definition.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+        owner = parent;
+        changed = message;
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+        const auto& work = monitor.rcWork;
+        const int dpi = static_cast<int>(GetDpiForWindow(owner));
+        const int w = MulDiv(width, dpi ? dpi : 96, 96);
+        const int h = MulDiv(height, dpi ? dpi : 96, 96);
+        const DWORD style = WS_EX_TOOLWINDOW | (values.surface == Appearance::Surface::Glass ? WS_EX_LAYERED : 0);
+        window = CreateWindowExW(style, windowClass, L"NotchDock Einstellungen", WS_POPUP,
+            work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2,
+            w, h, owner, nullptr, instance, this);
+        if (!window) return;
+        shapeWindow();
+    }
+    SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    liveGlass->sync(window, (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) != 0);
+    InvalidateRect(window, nullptr, FALSE);
+    UpdateWindow(window);
+    SetForegroundWindow(window);
+}
+
+void Settings::close() {
+    editing = -1;
+    feedback.clear();
+    if (window) DestroyWindow(window);
+}
+
+void Settings::shapeWindow() {
+    RECT bounds{};
+    GetClientRect(window, &bounds);
+    const auto region = CreateRoundRectRgn(0, 0, bounds.right, bounds.bottom, px(20), px(20));
+    if (region && !SetWindowRgn(window, region, TRUE)) DeleteObject(region);
+}
+
+int Settings::selected(int row) const {
+    switch (row) {
+    case 0: return static_cast<int>(values.shape);
+    case 1: return static_cast<int>(values.theme);
+    case 2: return static_cast<int>(values.visualizer);
+    case 3: return static_cast<int>(values.musicBackground);
+    default: return static_cast<int>(values.surface);
+    }
+}
+
+void Settings::pick(int x, int y) {
+    if (x >= px(closeLeft) && y < px(36)) { close(); return; }
+    if (x >= px(12) && x < px(contentLeft - 18)) {
+        for (int i = 0; i < ARRAYSIZE(sections); ++i) {
+            const int top = sidebarTop + i * sidebarStep;
+            if (y >= px(top) && y < px(top + 30)) {
+                section = i;
+                editing = -1;
+                feedback.clear();
+                InvalidateRect(window, nullptr, FALSE);
+                return;
+            }
+        }
+    }
+    if (section == 1) {
+        for (int i = 0; i < 2; ++i) {
+            const int top = 84 + i * 70;
+            if (x >= px(contentLeft) && x < px(contentLeft + 228) && y >= px(top) && y < px(top + 26)) {
+                editing = i;
+                feedback.clear();
+                InvalidateRect(window, nullptr, FALSE);
+            }
+        }
+        return;
+    }
+    if (section == 2) {
+        if (x >= px(contentLeft) && x < px(contentLeft + 197) && y >= px(84) && y < px(110)) {
+            clockEnabled = !clockEnabled;
+            save();
+            InvalidateRect(window, nullptr, FALSE);
+            if (owner) PostMessageW(owner, changed, 0, 0);
+        }
+        return;
+    }
+    if (section == systemSection) {
+        if (x >= px(startupSwitchLeft) && x < px(startupSwitchLeft + startupSwitchWidth) &&
+            y >= px(startupSwitchTop) && y < px(startupSwitchTop + startupSwitchHeight)) {
+            const auto result = setStartup(!startsWithWindows());
+            feedback = result == ERROR_SUCCESS ? L"" :
+                L"Autostart konnte nicht gespeichert werden (Fehler " + std::to_wstring(result) + L").";
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        if (x >= px(startupSwitchLeft) && x < px(startupSwitchLeft + startupSwitchWidth) &&
+            y >= px(maximizeSwitchTop) && y < px(maximizeSwitchTop + startupSwitchHeight)) {
+            values.maximizeBehindDock = !values.maximizeBehindDock;
+            save();
+            InvalidateRect(window, nullptr, FALSE);
+            if (owner) PostMessageW(owner, changed, 0, 0);
+        }
+        if (x >= px(startupSwitchLeft) && x < px(startupSwitchLeft + startupSwitchWidth) &&
+            y >= px(gameSwitchTop) && y < px(gameSwitchTop + startupSwitchHeight)) {
+            values.gameStrip = !values.gameStrip;
+            save();
+            InvalidateRect(window, nullptr, FALSE);
+            if (owner) PostMessageW(owner, changed, 0, 0);
+        }
+        return;
+    }
+    for (int row = 0; row < ARRAYSIZE(groups); ++row) {
+        const int top = firstRow + row * rowHeight + 35;
+        if (y < px(top) || y >= px(top + 24)) continue;
+        int left = contentLeft;
+        for (int i = 0; i < groups[row].count; ++i) {
+            const int right = left + groups[row].choices[i].width;
+            if (x >= px(left) && x < px(right)) {
+                if (selected(row) == i) return;
+                switch (row) {
+                case 0: values.shape = static_cast<Appearance::Shape>(i); break;
+                case 1: values.theme = static_cast<Appearance::Theme>(i); break;
+                case 2: values.visualizer = static_cast<Appearance::Visualizer>(i); break;
+                case 3: values.musicBackground = static_cast<Appearance::MusicBackground>(i); break;
+                case 4:
+                    values.surface = static_cast<Appearance::Surface>(i);
+                    setPerPixelSurface(window, values.surface == Appearance::Surface::Glass);
+                    liveGlass->sync(window, values.surface == Appearance::Surface::Glass);
+                    break;
+                }
+                save();
+                InvalidateRect(window, nullptr, FALSE);
+                if (owner) PostMessageW(owner, changed, 0, 0);
+                return;
+            }
+            left = right + 5;
+        }
+    }
+}
+
+void Settings::paint() {
+    PAINTSTRUCT paint{};
+    const HDC screen = BeginPaint(window, &paint);
+    RECT client{};
+    GetClientRect(window, &client);
+    glass::Frame frame(client.right, client.bottom);
+    const bool glassMode = (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
+    bool presented = !glassMode;
+    const HDC dc = frame.pixels ? frame.dc : screen;
+    const auto rounded = [&](int left, int top, int right, int bottom, int radius, COLORREF color) {
+        const auto brush = CreateSolidBrush(color);
+        const auto previous = SelectObject(dc, brush);
+        const auto previousPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, px(left), px(top), px(right), px(bottom), px(radius), px(radius));
+        SelectObject(dc, previous);
+        SelectObject(dc, previousPen);
+        DeleteObject(brush);
+    };
+    const auto rgb = [](unsigned color) {
+        return RGB((color >> 16) & 255, (color >> 8) & 255, color & 255);
+    };
+    const auto background = values.backgroundColor();
+    const auto accent = values.accentColor();
+    const auto fill = CreateSolidBrush(rgb(background));
+    FillRect(dc, &client, fill);
+    DeleteObject(fill);
+    SetBkMode(dc, TRANSPARENT);
+    const auto font = [&](int size, int weight) {
+        return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, glassMode ? ANTIALIASED_QUALITY : CLEARTYPE_QUALITY,
+            0, L"Segoe UI");
+    };
+    const auto body = font(12, FW_NORMAL);
+    const auto heading = font(13, FW_SEMIBOLD);
+    const auto previousFont = SelectObject(dc, body);
+    const auto text = [&](PCWSTR value, int left, int top, int right, int bottom, COLORREF color,
+                          bool bold = false, bool center = false) {
+        RECT target{px(left), px(top), px(right), px(bottom)};
+        SelectObject(dc, bold ? heading : body);
+        SetTextColor(dc, color);
+        DrawTextW(dc, value, -1, &target, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
+                  DT_END_ELLIPSIS | (center ? DT_CENTER : DT_LEFT));
+    };
+    constexpr COLORREF white = RGB(245, 245, 245);
+    const COLORREF muted = glassMode ? RGB(225, 225, 225) : RGB(172, 172, 172);
+    text(L"NotchDock", 18, 7, 132, 35, white, true);
+    text(L"Einstellungen", contentLeft, 7, closeLeft, 35, muted);
+    rounded(closeLeft, 8, width - 9, 32, 8, rgb(mixColor(background, accent, 8)));
+    text(L"\u00D7", closeLeft, 8, width - 9, 32, white, false, true);
+    rounded(contentLeft - 18, 42, contentLeft - 17, height - 14, 0,
+            rgb(mixColor(background, accent, glassMode ? 37 : 15)));
+    for (int i = 0; i < ARRAYSIZE(sections); ++i) {
+        const int top = sidebarTop + i * sidebarStep;
+        if (section == i) rounded(12, top, contentLeft - 26, top + 30, 12, rgb(accent));
+        text(sections[i], 22, top, contentLeft - 26, top + 30,
+             section == i ? rgb(background) : muted, section == i);
+    }
+    if (section == 0) for (int row = 0; row < ARRAYSIZE(groups); ++row) {
+        const auto& group = groups[row];
+        const int top = firstRow + row * rowHeight;
+        rounded(contentLeft, top - 5, width - 18, top - 4, 0, rgb(mixColor(background, accent, 15)));
+        text(group.title, contentLeft, top, width - 18, top + 18, white, true);
+        text(group.help, contentLeft, top + 17, width - 18, top + 34, muted);
+        int left = contentLeft;
+        for (int i = 0; i < group.count; ++i) {
+            const int right = left + group.choices[i].width;
+            const bool active = selected(row) == i;
+            rounded(left, top + 35, right, top + 59, 17,
+                    rgb(active ? accent : mixColor(background, accent, 10)));
+            text(group.choices[i].label, left, top + 35, right, top + 59,
+                 active ? rgb(background) : white, false, true);
+            left = right + 5;
+        }
+    }
+    if (section == 1) {
+        for (int i = 0; i < 2; ++i) {
+            const int top = 84 + i * 70;
+            text(shortcutNames[i], contentLeft, top - 27, width - 18, top - 5, white, true);
+            rounded(contentLeft, top, contentLeft + 228, top + 26, 13,
+                    rgb(editing == i ? accent : mixColor(background, accent, 12)));
+            const auto label = editing == i ? std::wstring(L"K\u00FCrzel dr\u00FCcken \u00B7 Esc bricht ab") : shortcutLabel(i);
+            text(label.c_str(), contentLeft, top, contentLeft + 228, top + 26,
+                 editing == i ? rgb(background) : white, false, true);
+        }
+        text(feedback.c_str(), contentLeft, 194, width - 18, 220, white);
+    }
+    if (section == 2) {
+        text(L"Desktop-Uhr", contentLeft, 53, width - 18, 77, white, true);
+        rounded(contentLeft, 84, contentLeft + 197, 110, 13, rgb(clockEnabled ? accent : mixColor(background, accent, 12)));
+        text(clockEnabled ? L"Desktop-Uhr ausblenden" : L"Desktop-Uhr einblenden",
+             contentLeft, 84, contentLeft + 197, 110, clockEnabled ? rgb(background) : white, false, true);
+    }
+    if (section == systemSection) {
+        const auto drawSwitch = [&](int top, bool enabled) {
+            rounded(startupSwitchLeft, top, startupSwitchLeft + startupSwitchWidth,
+                    top + startupSwitchHeight, startupSwitchHeight,
+                    rgb(enabled ? accent : mixColor(background, accent, 28)));
+            constexpr int knobSize = 16;
+            constexpr int inset = (startupSwitchHeight - knobSize) / 2;
+            const int knobLeft = startupSwitchLeft + (enabled ? startupSwitchWidth - inset - knobSize : inset);
+            rounded(knobLeft, top + inset, knobLeft + knobSize, top + inset + knobSize,
+                    knobSize, enabled ? rgb(background) : white);
+        };
+        text(L"Autostart", contentLeft, 50, startupSwitchLeft - 12, 74, white, true);
+        text(L"NotchDock automatisch bei der Windows-Anmeldung starten.",
+             contentLeft, 74, startupSwitchLeft - 12, 94, muted);
+        drawSwitch(startupSwitchTop, startsWithWindows());
+        text(feedback.c_str(), contentLeft, 102, width - 18, 127, white);
+        text(L"Fenster hinter der Taskleiste", contentLeft, 123, startupSwitchLeft - 12, 147, white, true);
+        text(L"Maximierte Fenster reichen bis zum unteren Bildschirmrand.",
+             contentLeft, 147, startupSwitchLeft - 12, 167, muted);
+        drawSwitch(maximizeSwitchTop, values.maximizeBehindDock);
+        text(L"Spielleiste", contentLeft, 196, startupSwitchLeft - 12, 220, white, true);
+        text(L"Leistungswerte bei randlosem Vollbild oben einblenden.",
+             contentLeft, 220, startupSwitchLeft - 12, 240, muted);
+        drawSwitch(gameSwitchTop, values.gameStrip);
+    }
+    SelectObject(dc, previousFont);
+    if (heading) DeleteObject(heading);
+    if (body) DeleteObject(body);
+    if (frame.pixels && glassMode) {
+        constexpr unsigned rimMarker = 0x010203;
+        const auto region = CreateRoundRectRgn(0, 0, client.right, client.bottom, px(20), px(20));
+        const auto rim = CreateSolidBrush(rgb(rimMarker));
+        if (region && rim) FrameRgn(dc, region, rim, std::max(1, px(1)), std::max(1, px(1)));
+        if (rim) DeleteObject(rim);
+        if (region) DeleteObject(region);
+        GdiFlush();
+        glass::Stop stops[5];
+        glass::surfaceStops(background, stops);
+        const bool hasBackdrop = liveGlass->ready(window);
+        for (int y = 0; y < client.bottom; ++y) {
+            for (int x = 0; x < client.right; ++x) {
+                auto& pixel = frame.pixels[y * client.right + x];
+                const unsigned color = pixel & 0xFFFFFF;
+                if (color == background || color == rimMarker) {
+                    pixel = glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
+                        client.right * 0.25f, static_cast<float>(client.bottom));
+                    if (hasBackdrop)
+                        pixel = glass::over(pixel, liveGlass->sample(x, y, client.right, client.bottom));
+                    if (color == rimMarker)
+                        pixel = glass::over(glass::pixel(glass::rimStops, static_cast<float>(x),
+                            static_cast<float>(y), client.right * 0.48f, static_cast<float>(client.bottom)), pixel);
+                } else {
+                    pixel = color | 0xFF000000;
+                }
+            }
+        }
+        presented = frame.present(window);
+    } else if (frame.pixels) {
+        BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+    }
+    EndPaint(window, &paint);
+    if (!presented) {
+        liveGlass->sync(window, false);
+        setPerPixelSurface(window, false);
+        InvalidateRect(window, nullptr, FALSE);
+        UpdateWindow(window);
+    }
+}
+
+LRESULT CALLBACK Settings::dispatch(HWND window, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+        auto* self = static_cast<Settings*>(create->lpCreateParams);
+        self->window = window;
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    }
+    auto* self = reinterpret_cast<Settings*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    return self ? self->handle(message, wp, lp) : DefWindowProcW(window, message, wp, lp);
+}
+
+LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
+    switch (message) {
+    case WM_TIMER:
+        if (wp == glass::WindowBackdrop::timer) { liveGlass->tick(window); return 0; }
+        break;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: paint(); return 0;
+    case WM_NCHITTEST: {
+        POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (ScreenToClient(window, &point) && point.y >= 0 && point.y < px(36) && point.x < px(closeLeft))
+            return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_LBUTTONUP: pick(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)); return 0;
+    case WM_SYSKEYDOWN:
+    case WM_KEYDOWN:
+        if (editing >= 0) {
+            if (wp == VK_ESCAPE) { editing = -1; feedback.clear(); }
+            else if (wp != VK_CONTROL && wp != VK_MENU && wp != VK_SHIFT && !(lp & (1L << 30))) {
+                UINT modifiers{};
+                if (GetKeyState(VK_CONTROL) < 0) modifiers |= MOD_CONTROL;
+                if (GetKeyState(VK_MENU) < 0) modifiers |= MOD_ALT;
+                if (GetKeyState(VK_SHIFT) < 0) modifiers |= MOD_SHIFT;
+                assignShortcut(editing, modifiers, static_cast<UINT>(wp));
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) { close(); return 0; }
+        break;
+    case WM_DPICHANGED: {
+        const auto* position = reinterpret_cast<RECT*>(lp);
+        SetWindowPos(window, nullptr, position->left, position->top, position->right - position->left,
+                     position->bottom - position->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        shapeWindow();
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+    }
+    case WM_NCDESTROY:
+        liveGlass->sync(window, false);
+        return DefWindowProcW(std::exchange(window, nullptr), message, wp, lp);
+    default: break;
+    }
+    return DefWindowProcW(window, message, wp, lp);
+}
