@@ -1435,6 +1435,8 @@ private:
                 const float halfH = static_cast<float>(cover->height) * fit / 2.0f;
                 ui_pixels::image(target.Get(), coverBitmap.Get(), D2D1::RectF(
                     69 - halfW, 88 - halfH, 69 + halfW, 88 + halfH));
+            } else {
+                drawCoverNote({69, 88}, 3.0f);
             }
             text(media.title(), trackFormat.Get(), D2D1::RectF(126, 49, 432, 75), palette::foreground);
             text(media.artist(), artistFormat.Get(), D2D1::RectF(126, 84, 298, 107), palette::secondary);
@@ -1482,6 +1484,17 @@ private:
         return mixColor(color, 0xFFFFFF, 40);
     }
 
+    void drawCoverNote(D2D1_POINT_2F center, float scale) {
+        brush->SetColor(D2D1::ColorF(palette::foreground));
+        const D2D1_POINT_2F stemTop{center.x + scale, center.y - 5 * scale};
+        ui_pixels::line(target.Get(), {stemTop.x, center.y + 2 * scale}, stemTop,
+                        brush.Get(), 1.4f * scale);
+        ui_pixels::line(target.Get(), stemTop, {center.x + 4 * scale, center.y - 4 * scale},
+                        brush.Get(), 1.4f * scale);
+        target->FillEllipse(D2D1::Ellipse({center.x - scale, center.y + 3 * scale},
+                                         2.7f * scale, 1.9f * scale), brush.Get());
+    }
+
     void drawCompactMedia(const std::shared_ptr<const Media::Cover>& cover,
                           const Appearance& appearance, bool playing) {
         const auto frame = D2D1::RoundedRect(D2D1::RectF(12, 5, 34, 27), 5, 5);
@@ -1494,10 +1507,7 @@ private:
             ui_pixels::image(target.Get(), coverBitmap.Get(), D2D1::RectF(23 - halfW, 16 - halfH,
                                                             23 + halfW, 16 + halfH));
         } else {
-            brush->SetColor(D2D1::ColorF(palette::foreground));
-            ui_pixels::line(target.Get(), {24, 18}, {24, 11}, brush.Get(), 1.4f);
-            ui_pixels::line(target.Get(), {24, 11}, {27, 12}, brush.Get(), 1.4f);
-            target->FillEllipse(D2D1::Ellipse({22, 19}, 2.7f, 1.9f), brush.Get());
+            drawCoverNote({23, 16}, 1.0f);
         }
         const auto elapsed = playing ?
             std::chrono::duration<double>(Clock::now().time_since_epoch()).count() : 0.0;

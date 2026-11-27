@@ -10,6 +10,7 @@
 #include "settings.h"
 #include "glass.h"
 #include "glass_backdrop.h"
+#include "launcher.h"
 #include "media.h"
 #include "window_preview_capture.h"
 
@@ -831,10 +832,9 @@ struct Dock::State {
         app.triedIcon = true;
         const int desired = pixels(iconSize);
         if (app.store || (!app.window && !app.launcher.empty())) {
-            if (app.packaged) {
-                loadShellIcon(app, desired, L"shell:AppsFolder\\" + app.launcher);
-            } else {
-                loadShellIcon(app, desired, app.launcher);
+            ComPtr<IWICBitmap> source;
+            if (Launcher::icon(app.launcher, desired, wic.Get(), source.GetAddressOf())) {
+                loadBitmap(app, source.Get(), desired);
             }
             return app.icon.Get();
         }
@@ -863,19 +863,6 @@ struct Dock::State {
             loadBitmap(app, source.Get(), desired);
         }
         return app.icon.Get();
-    }
-
-    void loadShellIcon(App& app, int size, const std::wstring& path) {
-        ComPtr<IShellItemImageFactory> image;
-        if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr,
-            IID_PPV_ARGS(image.GetAddressOf())))) return;
-        HBITMAP icon{};
-        if (FAILED(image->GetImage({size, size}, SIIGBF_ICONONLY | SIIGBF_INCACHEONLY, &icon))) return;
-        ComPtr<IWICBitmap> source;
-        const auto result = wic->CreateBitmapFromHBITMAP(icon, nullptr, WICBitmapUsePremultipliedAlpha,
-                                                        source.GetAddressOf());
-        DeleteObject(icon);
-        if (SUCCEEDED(result)) loadBitmap(app, source.Get(), size);
     }
 
     void loadBitmap(App& app, IWICBitmap* source, int desired) {

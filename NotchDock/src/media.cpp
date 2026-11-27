@@ -8,6 +8,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <mutex>
@@ -21,6 +22,7 @@ using namespace Windows::Storage::Streams;
 using Manager = GlobalSystemMediaTransportControlsSessionManager;
 using Session = GlobalSystemMediaTransportControlsSession;
 using Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
+constexpr auto coverRetryDelay = std::chrono::milliseconds{750};
 
 void mediaError(std::uint32_t code = E_FAIL) {
     diagnostics::log(diagnostics::Event::MediaOperation, diagnostics::Domain::HResult, code);
@@ -173,14 +175,19 @@ struct Media::State {
                                         uint64_t id) {
         try {
             co_await resume_background();
-            auto properties = co_await source.TryGetMediaPropertiesAsync();
-            target->post([id, properties](State& self) {
-                if (id != self.trackId || !properties) return;
-                self.title = properties.Title().c_str();
-                self.artist = properties.Artist().c_str();
-                self.thumbnail = properties.Thumbnail();
-                self.loadCover();
-            });
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const auto properties = co_await source.TryGetMediaPropertiesAsync();
+                const auto image = properties ? properties.Thumbnail() : nullptr;
+                target->post([id, properties, image](State& self) {
+                    if (id != self.trackId || !properties) return;
+                    self.title = properties.Title().c_str();
+                    self.artist = properties.Artist().c_str();
+                    self.thumbnail = image;
+                    self.loadCover();
+                });
+                if (image || attempt == 1) break;
+                co_await resume_after(coverRetryDelay);
+            }
         } catch (const hresult_error& error) { mediaError(error.code()); }
         catch (...) { mediaError(); }
     }
@@ -202,7 +209,8 @@ struct Media::State {
     }
 
     static fire_and_forget decodeCover(std::shared_ptr<Inbox> target,
-                                      IRandomAccessStreamReference source, uint64_t id) {
+                                      IRandomAccessStreamReference source, uint64_t id,
+                                      bool retry = true) {
         try {
             co_await resume_background();
             const auto stream = co_await source.OpenReadAsync();
@@ -226,8 +234,15 @@ struct Media::State {
             target->post([id, result](State& self) {
                 if ((self.expanded || self.active) && id == self.coverId) self.artwork = result;
             });
+            co_return;
         } catch (const hresult_error& error) { mediaError(error.code()); }
         catch (...) { mediaError(); }
+        if (!retry) co_return;
+        co_await resume_after(coverRetryDelay);
+        target->post([id](State& self) {
+            if (id == self.coverId && (self.expanded || self.active) && self.thumbnail)
+                decodeCover(self.inbox, self.thumbnail, id, false);
+        });
     }
 
     Session matchingPlayback(const std::wstring& appId, const std::wstring& executable) const {
