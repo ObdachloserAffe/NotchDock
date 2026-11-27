@@ -2,6 +2,39 @@
 
 Pro Gerät, Netz oder Aufnahmeszenario einen Lauf erfassen. Status: **OK**, **Fehler**, **Blockiert** oder **Offen**. Ein blockierter Test zählt nicht als bestanden. Die Sollwerte stehen im [Testplan](TESTPLAN.md).
 
+## Lokaler Abnahmelauf 2026-11-27
+
+Buildbasis `79b0e5c`, Version `0.1.0.0`, Windows 11 x64 Build 26200, interaktive Entwicklersitzung. Frischer Paketbuild mit MSVC 19.44, SDK 10.0.26100 und Inno Setup 6.7.3. `dumpbin` bestätigte x64 sowie keine dynamischen MSVC-/UCRT-Importe im Paket-Payload. Das Setup misst 2.427.606 Byte. SHA-256 `86695F00FF9CDCD3CB638624881438501008D81377BC1B972AE55CBE998FDFDA`.
+
+| ID | Status | UTC und Messung |
+| --- | --- | --- |
+| I1 | Bestanden im Testordner | 09:43:04Z. Setup Exit 0, EXE und Deinstallationseintrag vorhanden, beide Verknüpfungen vorhanden, `Komma` zeigt auf Test-EXE. Native Haupt-Taskleiste laut Win32 sichtbar. |
+| I2 | Teilweise bestanden | 09:43:04Z. Start der installierten EXE erzeugt App und Recovery-Helfer. Native Taskleiste laut Win32 ausgeblendet. Anmeldung und Start per Verknüpfung offen. |
+| I3 | Bestanden für dieselbe Version | 09:43:12Z. Setup Exit 0, 7.639 ms Gesamtzeit, null Prozesse, native Taskleiste sichtbar, `Komma` weiterhin auf Test-EXE. Installierte EXE danach erneut gestartet und Übernahme der Taskleiste bestätigt. |
+| I4 | Bestanden | 09:43:20Z. Uninstaller Exit 0, 7.754 ms Gesamtzeit. EXE und Prozesse weg, native Taskleiste laut Win32 sichtbar, `Komma`, Deinstallationseintrag und beide Links entfernt. |
+| I5 | Offen | Ab- und Anmeldung in einem Testkonto. I1–I4 liefen per Silent-Setup in der bestehenden Sitzung und decken den Setup-Assistenten im frischen Standardkonto nicht ab. |
+
+Hardware-Bestandsaufnahme um 09:44:06Z. Windows meldete eine Kamera, einen Audio-Endpunkt, einen Monitor und ein öffentliches IPv4-Netzprofil. Der interne WMI-Helligkeitspfad war aktiv und meldete 49 % sowie 101 Stufen. Die ADS-Probe im Workspace konnte `Zone.Identifier` mit `ZoneId=3` schreiben und zurücklesen. Es wurde keine Firewall-Regel geändert.
+
+| IDs | Status | Einordnung |
+| --- | --- | --- |
+| T1–T3 | Offen | Kein gekoppeltes Mobilgerät für den End-to-End-Test verfügbar. Das öffentliche Netzprofil wurde nur ausgelesen. |
+| T4 | Blockiert | Kein Testziel ohne ADS nachgewiesen. Der ADS-Rundlauf am Workspace ist eine separate Vorprüfung. |
+| K1 / A1 | Offen | Windows-Geräteerkennung geprüft. Kamerabild, Wechsel, Wiederfreigabe, Pegel und Abziehen nicht abgenommen. |
+| D1 | Teilweise geprüft | WMI-Lesezugriff gemessen. Regler-Reaktion und sichtbarer Endwert sowie DDC/CI an einem externen Monitor offen. |
+
+Die Inno-Logs enthalten bei I3 und I4 keinen Eintrag zum Sichtbarkeits-Fallback. In der App-Diagnose zum R1-Lauf stehen um 09:45:18Z und 09:46:19Z Einträge `window / operation / win32 / 0x00000000`. Daraus lässt sich kein Aufnahmefehler ableiten.
+
+| ID | Status | UTC und Messung |
+| --- | --- | --- |
+| R1 | Container-Messung bestanden | Aufnahmekommando 09:45:20.082Z, Stopp 09:46:20.877Z. MP4 1920 × 1080, 60,3667 s, 21.292.258 Byte, 3.622 Video-Samples, 60,00 Samples/s. Null PTS-Abstände über 25 ms, größter Abstand 16,67 ms. Exklusiver Lesezugriff 145 ms nach Stopp. |
+| R2 | Offen | Vergleichslauf unter reproduzierbarer CPU-/GPU-Last fehlt. |
+| R3 | Offen | Separater Testbuild mit zwei injizierten Renderfehlern für den Aufnahmevergleich nötig. |
+| R4 | Blockiert | Nur ein Monitor erkannt. |
+| R5 | Shutdown und Container-Messung bestanden | Aufnahmekommando 09:47:16.169Z, reguläres Schließen 09:47:21.544Z. MP4 1920 × 1080, 5,6333 s, 2.315.940 Byte, 338 Video-Samples, 60,00 Samples/s. Null PTS-Abstände über 25 ms, maximal 16,67 ms. Exklusiver Lesezugriff nach 712 ms. Null NotchDock-Prozesse, native Taskleiste laut Win32 sichtbar. |
+
+R1 und R5 liefen im lokalen Entwicklerbuild. Dauer und Auflösung stammen aus Windows-Dateimetadaten. Samplezahl und PTS-Abstände stammen aus den MP4-Tabellen `stsz`, `stts` und gegebenenfalls `ctts`. Das sind Container-Messwerte. Dekodierbare Frames, Wiederholbilder, ausgelassene Aufnahmeintervalle und Zeit bis zur vollständig geprüften Wiedergabe bleiben offen. Die 145 ms und 712 ms messen die Zeit bis zum exklusiven Dateizugriff. Zwei frühe R5-Versuche erzeugten mit der automatisierten Navigation keine neue MP4. Nach dem expliziten Zurücksetzen der Notch-Ansicht gelang der protokollierte Lauf.
+
 ## Laufdaten
 
 | Feld | Eintrag |

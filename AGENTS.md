@@ -125,6 +125,8 @@ git push origin refs/tags/v0.1.0.0
 
 ## Bisher verifiziert
 
+- 27.11.2026 · Setup 0.1.0.0 auf Windows 11 Build 26200 · frischer x64-Paketbuild ohne dynamische MSVC-/UCRT-Importe · I1/I3/I4 bestanden, I2 teilweise, I5 offen · R1/R5 mit 60,00 MP4-Samples/s und ohne PTS-Abstand über 25 ms, Dekodierung und Sichtprüfung offen. Messwerte, SHA-256 und Gerätestatus stehen im [Abnahmelauf](NotchDock/HARDWARE-ABNAHME.md#lokaler-abnahmelauf-2026-11-27).
+
 - Single-EXE-Setup mit Inno Setup 6.7.3 und statischem x64-Payload unter Windows 11 geprüft. Installation ins separate Testverzeichnis, erneutes Setup bei laufender Ersatz-Taskleiste und Deinstallation bei laufender App waren erfolgreich. Autostart und Rückkehr der Windows-Taskleiste wurden kontrolliert. Die Hardware-Abnahme auf frischen Windows-10-/11-Systemen bleibt offen.
 
 - x64-Release mit MSVC v143 und Windows SDK 10.0.26100 unter Windows 11. Zweitstarts mit und ohne `--no-taskbar` beenden sich. Erzwungenes Ende des Hauptprozesses blendete die native Taskleiste wieder ein. Verspätete Helferbereitschaft ließ native Taskleiste und Arbeitsfläche intakt.
