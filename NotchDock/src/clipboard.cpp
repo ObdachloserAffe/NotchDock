@@ -18,6 +18,7 @@ constexpr size_t maxEntry = 12 * 1024 * 1024;
 constexpr size_t maxImage = 40 * 1024 * 1024;
 constexpr size_t maxHistory = 64 * 1024 * 1024;
 constexpr size_t maxCount = 24;
+constexpr double previewEdge = 256.0;
 
 struct OpenedClipboard {
     explicit OpenedClipboard(HWND window) : open(OpenClipboard(window) != FALSE) {}
@@ -66,7 +67,7 @@ bool makePreview(ClipboardHistory::Entry& entry, std::vector<uint8_t>& bytes) {
     if (FAILED(frame->GetSize(&width, &height)) || !width || !height ||
         static_cast<uint64_t>(width) * height > 64000000) return false;
     entry.detail = std::to_wstring(width) + L" \u00D7 " + std::to_wstring(height);
-    const double ratio = std::min(1.0, 192.0 / std::max(width, height));
+    const double ratio = std::min(1.0, previewEdge / std::max(width, height));
     const UINT smallW = std::max(1u, static_cast<UINT>(width * ratio));
     const UINT smallH = std::max(1u, static_cast<UINT>(height * ratio));
     ComPtr<IWICBitmapScaler> scaler;
@@ -123,7 +124,7 @@ void describeImage(ClipboardHistory::Entry& entry, UINT png) {
     const size_t bytes = header.biBitCount / 8;
     const size_t stride = (static_cast<size_t>(width) * bytes + 3) & ~size_t{3};
     if (height > (entry.data.size() - header.biSize) / stride) return;
-    const double scale = std::min(1.0, 192.0 / std::max(width, height));
+    const double scale = std::min(1.0, previewEdge / std::max(width, height));
     entry.width = std::max(1u, static_cast<UINT>(width * scale));
     entry.height = std::max(1u, static_cast<UINT>(height * scale));
     entry.preview.resize(static_cast<size_t>(entry.width) * entry.height * 4);

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include "settings.h"
 
@@ -47,6 +48,24 @@ inline unsigned over(unsigned front, unsigned back) {
         result |= channel << shift;
     }
     return result;
+}
+
+inline unsigned coverage(unsigned premultiplied, unsigned amount) {
+    if (amount == 255) return premultiplied;
+    if (!amount) return 0;
+    unsigned result{};
+    for (unsigned shift : {0u, 8u, 16u, 24u})
+        result |= ((((premultiplied >> shift) & 255) * amount + 127) / 255) << shift;
+    return result;
+}
+
+inline unsigned roundedCoverage(int x, int y, int width, int height, float radius, float inset = 0) {
+    const float px = x + 0.5f, py = y + 0.5f;
+    const float corner = radius + inset;
+    const float dx = std::max({0.0f, corner - px, px - (width - corner)});
+    const float dy = std::max({0.0f, corner - py, py - (height - corner)});
+    const float distance = dx == 0 ? dy : dy == 0 ? dx : std::hypot(dx, dy);
+    return static_cast<unsigned>(std::lround(std::clamp(radius + 0.5f - distance, 0.0f, 1.0f) * 255));
 }
 
 class Frame {

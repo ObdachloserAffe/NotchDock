@@ -253,6 +253,10 @@ void Settings::close() {
 }
 
 void Settings::shapeWindow() {
+    if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) {
+        SetWindowRgn(window, nullptr, TRUE);
+        return;
+    }
     RECT bounds{};
     GetClientRect(window, &bounds);
     const auto region = CreateRoundRectRgn(0, 0, bounds.right, bounds.bottom, px(20), px(20));
@@ -354,6 +358,7 @@ void Settings::pick(int x, int y) {
                 case 4:
                     values.surface = static_cast<Appearance::Surface>(i);
                     setPerPixelSurface(window, values.surface == Appearance::Surface::Glass);
+                    shapeWindow();
                     liveGlass->sync(window, values.surface == Appearance::Surface::Glass);
                     break;
                 }
@@ -377,6 +382,21 @@ void Settings::paint() {
     bool presented = !glassMode;
     const HDC dc = frame.pixels ? frame.dc : screen;
     const auto rounded = [&](int left, int top, int right, int bottom, int radius, COLORREF color) {
+        if (frame.pixels && radius > 0) {
+            GdiFlush();
+            const int x = px(left), y = px(top), w = px(right) - x, h = px(bottom) - y;
+            const float corner = std::min(px(radius), std::min(w, h)) / 2.0f;
+            const unsigned rgb = (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
+            for (int row = std::max(y, 0); row < std::min(y + h, static_cast<int>(client.bottom)); ++row) {
+                for (int col = std::max(x, 0); col < std::min(x + w, static_cast<int>(client.right)); ++col) {
+                    const auto mask = glass::roundedCoverage(col - x, row - y, w, h, corner);
+                    if (!mask) continue;
+                    auto& pixel = frame.pixels[static_cast<size_t>(row) * client.right + col];
+                    pixel = glass::over(glass::coverage(rgb | 0xFF000000, mask), pixel | 0xFF000000);
+                }
+            }
+            return;
+        }
         const auto brush = CreateSolidBrush(color);
         const auto previous = SelectObject(dc, brush);
         const auto previousPen = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -499,12 +519,8 @@ void Settings::paint() {
     if (heading) DeleteObject(heading);
     if (body) DeleteObject(body);
     if (frame.pixels && glassMode) {
-        constexpr unsigned rimMarker = 0x010203;
-        const auto region = CreateRoundRectRgn(0, 0, client.right, client.bottom, px(20), px(20));
-        const auto rim = CreateSolidBrush(rgb(rimMarker));
-        if (region && rim) FrameRgn(dc, region, rim, std::max(1, px(1)), std::max(1, px(1)));
-        if (rim) DeleteObject(rim);
-        if (region) DeleteObject(region);
+        const float corner = px(20) / 2.0f;
+        const float border = static_cast<float>(std::max(1, px(1)));
         GdiFlush();
         glass::Stop stops[5];
         glass::surfaceStops(background, stops);
@@ -513,17 +529,24 @@ void Settings::paint() {
             for (int x = 0; x < client.right; ++x) {
                 auto& pixel = frame.pixels[y * client.right + x];
                 const unsigned color = pixel & 0xFFFFFF;
-                if (color == background || color == rimMarker) {
+                const unsigned outer = glass::roundedCoverage(x, y, client.right, client.bottom, corner);
+                if (!outer) { pixel = 0; continue; }
+                if (color == background) {
                     pixel = glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
                         client.right * 0.25f, static_cast<float>(client.bottom));
                     if (hasBackdrop)
                         pixel = glass::over(pixel, liveGlass->sample(x, y, client.right, client.bottom));
-                    if (color == rimMarker)
-                        pixel = glass::over(glass::pixel(glass::rimStops, static_cast<float>(x),
-                            static_cast<float>(y), client.right * 0.48f, static_cast<float>(client.bottom)), pixel);
+                    const unsigned inner = glass::roundedCoverage(x, y, client.right, client.bottom,
+                                                                 std::max(0.0f, corner - border), border);
+                    if (inner < outer) {
+                        const auto rim = glass::pixel(glass::rimStops, static_cast<float>(x),
+                            static_cast<float>(y), client.right * 0.48f, static_cast<float>(client.bottom));
+                        pixel = glass::over(glass::coverage(rim, (outer - inner) * 255 / outer), pixel);
+                    }
                 } else {
                     pixel = color | 0xFF000000;
                 }
+                pixel = glass::coverage(pixel, outer);
             }
         }
         presented = frame.present(window);
@@ -534,6 +557,7 @@ void Settings::paint() {
     if (!presented) {
         liveGlass->sync(window, false);
         setPerPixelSurface(window, false);
+        shapeWindow();
         InvalidateRect(window, nullptr, FALSE);
         UpdateWindow(window);
     }

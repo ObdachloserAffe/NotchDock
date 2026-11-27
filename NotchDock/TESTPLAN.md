@@ -7,9 +7,9 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 - [ ] Mit VS 2022 Build Tools (MSVC v143, Windows SDK mit C++/WinRT-Headern) und CMake ≥ 3.21 konfigurieren und bauen. Eine noch laufende ältere Island vor dem Start beenden, damit Strg+Alt+N frei ist.
 
   ```powershell
-  cmake -S . -B build-vs2022-album-backdrop -G "Visual Studio 17 2022" -A x64
-  cmake --build build-vs2022-album-backdrop --config Release
-  .\build-vs2022-album-backdrop\Release\NotchDock.exe
+  cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+  cmake --build build --config Release
+  .\build\Release\NotchDock.exe
   ```
 
 - [ ] Beim Start bleibt das bisherige Fenster aktiv. Die kompakte schwarze Pille sitzt oben mittig. Kein Taskleisteneintrag.
@@ -83,9 +83,9 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 - [ ] Eine laufende Island vor dem manuellen Test regulär beenden. Die Testversion ohne Parameter starten. Die schwarze Leiste liegt mittig am unteren Rand des Hauptmonitors und die dortige Windows-Taskleiste wird ausgeblendet. Mit `--no-taskbar` erscheint nur die obere Island.
 
   ```powershell
-  cmake -S . -B build-vs2022-album-backdrop -G "Visual Studio 17 2022" -A x64
-  cmake --build build-vs2022-album-backdrop --config Release
-  .\build-vs2022-album-backdrop\Release\NotchDock.exe
+  cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+  cmake --build build --config Release
+  .\build\Release\NotchDock.exe
   ```
 
 - [ ] Das Startsymbol und das Reglersymbol anklicken. Das native Startmenü und auf Windows 11 die Schnelleinstellungen bzw. auf Windows 10 das Info-Center öffnen sich. Die drei Linien und Griffe des Reglersymbols bei 100 % und 150 % auf klare Kanten prüfen. Uhr und Datum entsprechen den lokalen Einstellungen.

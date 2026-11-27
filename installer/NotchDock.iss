@@ -66,6 +66,7 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:Launch}"; Flags: nowait postinsta
 
 [Code]
 const
+  { Legacy class name also identifies versions already installed before the source folder rename. }
   MainWindowClass = 'IslandOverlay.Window';
   InstanceMutex = 'Local\NotchDock.Instance';
   TrayWindowClass = 'Shell_TrayWnd';

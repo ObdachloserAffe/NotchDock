@@ -1,3 +1,5 @@
+#include "ui_motion.h"
+#include "ui_pixels.h"
 #include "diagnostics.h"
 #include <windows.h>
 #include <ole2.h>
@@ -60,6 +62,7 @@ constexpr int desktopClockWidth = 520;
 constexpr int desktopClockHeight = 112;
 constexpr UINT phoneShareLifetime = 5 * 60 * 1000;
 constexpr UINT redrawMessage = WM_APP;
+constexpr UINT openViewMessage = WM_APP + 13;
 constexpr UINT layoutMessage = WM_APP + 1;
 constexpr UINT mediaMessage = WM_APP + 2;
 constexpr UINT volumeMessage = WM_APP + 3;
@@ -256,7 +259,7 @@ public:
 
     bool draw(HWND window, POINT position, SIZE size, SIZE capacity, bool focused,
               const Media& media, double expansion, float scale, std::optional<double> scrub,
-              std::optional<Media::Action> hovered, const FileShelf& shelf, size_t firstFile,
+              const std::array<float, 3>& hover, float contentOpacity, const FileShelf& shelf, size_t firstFile,
               bool shelfOpen, bool incoming, const Volume& volume, const ClipboardHistory& history,
               bool clipboardOpen, ClipKind filter, size_t firstClip, std::wstring_view clipStatus,
               bool widgetsOpen, const Widgets& widgets, const PhoneShare& phoneShare, bool phonePanel,
@@ -266,8 +269,8 @@ public:
               std::optional<CallDevices::Kind> chooser, size_t firstDevice, bool cameraOpen,
               const Appearance& appearance) {
         drawError = ERROR_GEN_FAILURE;
-        if (capacity.cx != width || capacity.cy != height) {
-            if (!allocate(capacity)) {
+        if (capacity.cx > width || capacity.cy > height) {
+            if (!allocate({std::max(capacity.cx, width), std::max(capacity.cy, height)})) {
                 reset();
                 return false;
             }
@@ -279,6 +282,8 @@ public:
         const auto pill = D2D1::RoundedRect(D2D1::RectF(1, 1, right, bottom),
                                           radius, radius);
         target->BeginDraw();
+        target->PushAxisAlignedClip({0, 0, static_cast<float>(size.cx), static_cast<float>(size.cy)},
+                                    D2D1_ANTIALIAS_MODE_ALIASED);
         target->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
         const auto border = focused ? appearance.accentColor() :
             incoming ? palette::secondary : appearance.edgeColor();
@@ -328,6 +333,13 @@ public:
             target->DrawRoundedRectangle(pill, focused ? brush.Get() : rim, glass ? 1.5f : 1.0f);
         }
         target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
+        const bool fadeContent = contentOpacity < 1.0f &&
+            (contentLayer || SUCCEEDED(target->CreateLayer(nullptr, contentLayer.GetAddressOf())));
+        if (fadeContent) {
+            auto layer = D2D1::LayerParameters();
+            layer.opacity = contentOpacity;
+            target->PushLayer(layer, contentLayer.Get());
+        }
         if (expansion == 1.0 && (shelfOpen || incoming)) {
             drawShelf(shelf, firstFile, incoming);
             if (phonePanel && !incoming) drawPhoneShare(phoneShare);
@@ -344,13 +356,14 @@ public:
             else drawCall(call, cameraOpen);
             if (cameraOpen) drawCamera(call);
         } else {
-            drawMedia(media, expansion, scrub, hovered, appearance);
+            drawMedia(media, expansion, scrub, hover, appearance);
             if (expansion == 1.0) {
                 if (volume.available()) drawVolume(volume);
                 if (media.available()) label(lyricsButton, L"Songtext", true, lyricsOpen);
                 if (lyricsOpen) drawLyrics(lyrics, media, scrub);
             }
         }
+        if (fadeContent) target->PopLayer();
         if (expansion == 1.0) {
             drawTabs(shelfOpen || incoming, clipboardOpen && !incoming, widgetsOpen && !incoming,
                      controlsOpen && !incoming, launcherOpen && !incoming, callOpen && !incoming, glass);
@@ -367,6 +380,7 @@ public:
             }
         }
         target->SetTransform(D2D1::Matrix3x2F::Identity());
+        target->PopAxisAlignedClip();
         return present(window, position, size);
     }
 
@@ -489,18 +503,18 @@ private:
     }
 
     ID2D1Brush* liveGlassBackground(float panelWidth, float panelHeight) {
-        if (!liveGlass.matches(glassBounds)) return nullptr;
+        if (liveGlass.image().empty()) return nullptr;
         if (!liveGlassBrush) {
             ComPtr<ID2D1Bitmap> sample;
             const auto properties = D2D1::BitmapProperties(
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-            if (FAILED(target->CreateBitmap(D2D1::SizeU(liveGlass.columns, liveGlass.rows), liveGlass.image.data(),
-                liveGlass.columns * sizeof(unsigned), properties, sample.GetAddressOf())) ||
+            if (FAILED(target->CreateBitmap(D2D1::SizeU(liveGlass.columns(), liveGlass.rows()), liveGlass.image().data(),
+                liveGlass.columns() * sizeof(unsigned), properties, sample.GetAddressOf())) ||
                 FAILED(target->CreateBitmapBrush(sample.Get(), D2D1::BitmapBrushProperties(),
                     liveGlassBrush.GetAddressOf()))) return nullptr;
         }
-        liveGlassBrush->SetTransform(D2D1::Matrix3x2F::Scale(panelWidth / liveGlass.columns,
-            panelHeight / liveGlass.rows));
+        liveGlassBrush->SetTransform(D2D1::Matrix3x2F::Scale(panelWidth / liveGlass.columns(),
+            panelHeight / liveGlass.rows()));
         return liveGlassBrush.Get();
     }
 
@@ -628,7 +642,7 @@ private:
 
     void text(std::wstring_view value, IDWriteTextFormat* format, D2D1_RECT_F box, UINT32 color) {
         brush->SetColor(D2D1::ColorF(color));
-        target->DrawText(value.data(), static_cast<UINT32>(value.size()), format, box, brush.Get(),
+        target->DrawText(value.data(), static_cast<UINT32>(value.size()), format, ui_pixels::Grid(target.Get()).origin(box), brush.Get(),
                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
@@ -645,37 +659,37 @@ private:
     }
 
     void skipButton(D2D1_RECT_F box, ID2D1PathGeometry* triangle, float direction,
-                    bool enabled, bool hovered) {
+                    bool enabled, float hover) {
         const float x = centerX(box);
-        if (enabled && hovered) {
-            brush->SetColor(D2D1::ColorF(palette::hover));
+        if (enabled && hover > 0) {
+            brush->SetColor(D2D1::ColorF(palette::hover, hover));
             target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, controlsY), 17, 17), brush.Get());
         }
         brush->SetColor(D2D1::ColorF(enabled ? palette::foreground : palette::muted));
         target->FillGeometry(triangle, brush.Get());
         const float bar = x + 6 * direction;
-        target->FillRectangle(D2D1::RectF(bar - 1, controlsY - 5, bar + 1, controlsY + 5),
+        ui_pixels::fill(target.Get(), D2D1::RectF(bar - 1, controlsY - 5, bar + 1, controlsY + 5),
                               brush.Get());
     }
 
-    void playButton(bool playing, bool enabled, bool hovered, bool glass) {
+    void playButton(bool playing, bool enabled, float hover, bool glass) {
         const float x = centerX(toggleButton);
         if (glass) {
             const auto button = D2D1::RoundedRect({x - 19, controlsY - 19, x + 19, controlsY + 19}, 12, 12);
-            brush->SetColor(D2D1::ColorF(0xFFFFFF, enabled ? (hovered ? 0.38f : 0.22f) : 0.10f));
+            brush->SetColor(D2D1::ColorF(0xFFFFFF, enabled ? std::lerp(0.22f, 0.38f, hover) : 0.10f));
             target->FillRoundedRectangle(button, brush.Get());
             brush->SetColor(D2D1::ColorF(0xFFFFFF, 0.24f));
             target->DrawRoundedRectangle(button, brush.Get());
             brush->SetColor(D2D1::ColorF(enabled ? palette::foreground : palette::secondary));
         } else {
-            brush->SetColor(D2D1::ColorF(enabled ? (hovered ? 0xFFFFFF : palette::foreground) : palette::track));
+            brush->SetColor(D2D1::ColorF(enabled ? mixColor(palette::foreground, 0xFFFFFF, static_cast<unsigned>(hover * 100)) : palette::track));
             target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, controlsY), 19, 19), brush.Get());
             brush->SetColor(D2D1::ColorF(enabled ? palette::background : palette::raised));
         }
         if (playing) {
-            target->FillRectangle(D2D1::RectF(x - 4, controlsY - 5, x - 1, controlsY + 5),
+            ui_pixels::fill(target.Get(), D2D1::RectF(x - 4, controlsY - 5, x - 1, controlsY + 5),
                                   brush.Get());
-            target->FillRectangle(D2D1::RectF(x + 1, controlsY - 5, x + 4, controlsY + 5),
+            ui_pixels::fill(target.Get(), D2D1::RectF(x + 1, controlsY - 5, x + 4, controlsY + 5),
                                   brush.Get());
         } else {
             target->FillGeometry(playIcon.Get(), brush.Get());
@@ -702,18 +716,18 @@ private:
             launcherSelected ? launcherTab : callSelected ? callTab : mediaTab;
         brush->SetColor(D2D1::ColorF(selected.left == mediaTab.left ? palette::foreground : inactive));
         const float note = centerX(mediaTab);
-        target->DrawLine({note - 3, 25}, {note - 3, 18}, brush.Get(), 1.5f);
-        target->DrawLine({note - 3, 18}, {note + 6, 15}, brush.Get(), 1.5f);
-        target->DrawLine({note + 6, 15}, {note + 6, 23}, brush.Get(), 1.5f);
+        ui_pixels::line(target.Get(), {note - 3, 25}, {note - 3, 18}, brush.Get(), 1.5f);
+        ui_pixels::line(target.Get(), {note - 3, 18}, {note + 6, 15}, brush.Get(), 1.5f);
+        ui_pixels::line(target.Get(), {note + 6, 15}, {note + 6, 23}, brush.Get(), 1.5f);
         target->FillEllipse(D2D1::Ellipse({note - 5, 25}, 2.7f, 1.9f), brush.Get());
         target->FillEllipse(D2D1::Ellipse({note + 4, 23}, 2.7f, 1.9f), brush.Get());
         brush->SetColor(D2D1::ColorF(shelfSelected ? palette::foreground : inactive));
         const float folder = centerX(shelfTab);
         target->DrawRoundedRectangle(D2D1::RoundedRect(
             D2D1::RectF(folder - 8, 18, folder + 8, 27), 2, 2), brush.Get(), 1.5f);
-        target->DrawLine({folder - 7, 18}, {folder - 7, 16}, brush.Get(), 1.5f);
-        target->DrawLine({folder - 7, 16}, {folder - 2, 16}, brush.Get(), 1.5f);
-        target->DrawLine({folder - 2, 16}, {folder, 18}, brush.Get(), 1.5f);
+        ui_pixels::line(target.Get(), {folder - 7, 18}, {folder - 7, 16}, brush.Get(), 1.5f);
+        ui_pixels::line(target.Get(), {folder - 7, 16}, {folder - 2, 16}, brush.Get(), 1.5f);
+        ui_pixels::line(target.Get(), {folder - 2, 16}, {folder, 18}, brush.Get(), 1.5f);
         const float clip = centerX(clipboardTab);
         brush->SetColor(D2D1::ColorF(clipboardSelected ? palette::foreground : inactive));
         target->DrawRoundedRectangle(D2D1::RoundedRect(
@@ -732,8 +746,8 @@ private:
         for (int i = 0; i < 3; ++i) {
             const float y = 16 + 5.0f * static_cast<float>(i);
             const float x = sliders + (i == 1 ? 2.5f : -2.5f);
-            target->DrawLine({sliders - 7, y}, {sliders + 7, y}, brush.Get(), 1.25f);
-            target->FillRectangle({x - 1, y - 2, x + 1, y + 2}, brush.Get());
+            ui_pixels::line(target.Get(), {sliders - 7, y}, {sliders + 7, y}, brush.Get(), 1.25f);
+            ui_pixels::fill(target.Get(), {x - 1, y - 2, x + 1, y + 2}, brush.Get());
         }
         brush->SetColor(D2D1::ColorF(launcherSelected ? palette::foreground : inactive));
         const float launcher = centerX(launcherTab);
@@ -748,7 +762,7 @@ private:
         for (int segment = 1; segment <= 12; ++segment) {
             const float angle = segment * (3.14159265f / 12);
             const D2D1_POINT_2F point{headset - 7 * std::cos(angle), 21 - 8 * std::sin(angle)};
-            target->DrawLine(last, point, brush.Get(), 1.35f);
+            ui_pixels::line(target.Get(), last, point, brush.Get(), 1.35f);
             last = point;
         }
         target->DrawRoundedRectangle(D2D1::RoundedRect({headset - 8, 21, headset - 4, 27}, 1, 1),
@@ -756,7 +770,7 @@ private:
         target->DrawRoundedRectangle(D2D1::RoundedRect({headset + 4, 21, headset + 8, 27}, 1, 1),
                                      brush.Get());
         brush->SetColor(D2D1::ColorF(palette::border));
-        target->DrawLine({324, 12}, {324, 28}, brush.Get(), 1.0f);
+        ui_pixels::line(target.Get(), {324, 12}, {324, 28}, brush.Get(), 1.0f);
         brush->SetColor(D2D1::ColorF(glass ? 0xE3E3E3 : palette::secondary));
         const float gear = centerX(settingsButton);
         target->DrawEllipse(D2D1::Ellipse({gear, 20}, 5.4f, 5.4f), brush.Get(), 1.35f);
@@ -765,12 +779,12 @@ private:
             const float angle = static_cast<float>(tooth) * 0.78539816f;
             const float dx = std::cos(angle);
             const float dy = std::sin(angle);
-            target->DrawLine({gear + 5.5f * dx, 20 + 5.5f * dy},
+            ui_pixels::line(target.Get(), {gear + 5.5f * dx, 20 + 5.5f * dy},
                 {gear + 7.7f * dx, 20 + 7.7f * dy}, brush.Get(), 1.7f);
         }
         brush->SetColor(D2D1::ColorF(palette::foreground));
         const float x = centerX(selected);
-        target->FillRectangle(D2D1::RectF(x - 1.5f, 31, x + 1.5f, 34), brush.Get());
+        ui_pixels::fill(target.Get(), D2D1::RectF(x - 1.5f, 31, x + 1.5f, 34), brush.Get());
     }
 
     ID2D1Bitmap* launcherIcon(size_t index, const std::wstring& path, int size) {
@@ -818,14 +832,14 @@ private:
                 target->DrawRoundedRectangle(D2D1::RoundedRect({x - 7, y - 4, x + 7, y + 5},
                                              1.5f, 1.5f), brush.Get(), 1.2f);
                 target->DrawEllipse(D2D1::Ellipse({x, y + 0.5f}, 2.7f, 2.7f), brush.Get(), 1.1f);
-                target->DrawLine({x - 3, y - 6}, {x + 2, y - 6}, brush.Get(), 1.25f);
+                ui_pixels::line(target.Get(), {x - 3, y - 6}, {x + 2, y - 6}, brush.Get(), 1.25f);
             } else if (i == 1) {
                 target->DrawEllipse(D2D1::Ellipse({x - 4, y - 4}, 2.5f, 2.5f), brush.Get(), 1.2f);
                 target->DrawEllipse(D2D1::Ellipse({x - 4, y + 4}, 2.5f, 2.5f), brush.Get(), 1.2f);
-                target->DrawLine({x - 2, y - 2}, {x + 6, y + 5}, brush.Get(), 1.2f);
-                target->DrawLine({x - 2, y + 2}, {x + 6, y - 5}, brush.Get(), 1.2f);
+                ui_pixels::line(target.Get(), {x - 2, y - 2}, {x + 6, y + 5}, brush.Get(), 1.2f);
+                ui_pixels::line(target.Get(), {x - 2, y + 2}, {x + 6, y - 5}, brush.Get(), 1.2f);
             } else if (recording == Status::Recording || recording == Status::Starting) {
-                target->FillRectangle({x - 4, y - 4, x + 4, y + 4}, brush.Get());
+                ui_pixels::fill(target.Get(), {x - 4, y - 4, x + 4, y + 4}, brush.Get());
             } else {
                 target->FillEllipse(D2D1::Ellipse({x, y}, 5, 5), brush.Get());
             }
@@ -841,8 +855,8 @@ private:
                 target->DrawRoundedRectangle(iconBox, brush.Get());
                 const float x = centerX(box);
                 brush->SetColor(D2D1::ColorF(palette::secondary));
-                target->DrawLine({x - 5, 118}, {x + 5, 118}, brush.Get(), 1.4f);
-                target->DrawLine({x, 113}, {x, 123}, brush.Get(), 1.4f);
+                ui_pixels::line(target.Get(), {x - 5, 118}, {x + 5, 118}, brush.Get(), 1.4f);
+                ui_pixels::line(target.Get(), {x, 113}, {x, 123}, brush.Get(), 1.4f);
             } else {
                 target->FillRoundedRectangle(iconBox, brush.Get());
                 const float x = centerX(box);
@@ -853,12 +867,12 @@ private:
                     const float h = static_cast<float>(image.height) * fit;
                     const float left = std::round((x - w / 2) * scale) / scale;
                     const float top = std::round((118 - h / 2) * scale) / scale;
-                    target->DrawBitmap(icon, {left, top, left + w, top + h});
+                    ui_pixels::image(target.Get(), icon, {left, top, left + w, top + h});
                 } else {
                     brush->SetColor(D2D1::ColorF(palette::secondary));
                     target->DrawRoundedRectangle(D2D1::RoundedRect({x - 9, 111, x + 9, 125}, 2, 2),
                                                  brush.Get(), 1.3f);
-                    target->DrawLine({x - 8, 115}, {x + 8, 115}, brush.Get(), 1.1f);
+                    ui_pixels::line(target.Get(), {x - 8, 115}, {x + 8, 115}, brush.Get(), 1.1f);
                 }
             }
             text(empty ? L"Hinzuf\u00FCgen" : std::wstring_view(slot.name), detailFormat.Get(),
@@ -877,13 +891,13 @@ private:
         const float x = circle.point.x;
         target->DrawRoundedRectangle(D2D1::RoundedRect({x - 5, 75, x + 5, 94}, 5, 5),
                                      brush.Get(), 2.0f);
-        target->DrawLine({x - 10, 90}, {x - 10, 95}, brush.Get(), 2.0f);
-        target->DrawLine({x + 10, 90}, {x + 10, 95}, brush.Get(), 2.0f);
-        target->DrawLine({x - 10, 95}, {x - 6, 101}, brush.Get(), 2.0f);
-        target->DrawLine({x + 10, 95}, {x + 6, 101}, brush.Get(), 2.0f);
-        target->DrawLine({x - 6, 101}, {x + 6, 101}, brush.Get(), 2.0f);
-        target->DrawLine({x, 101}, {x, 108}, brush.Get(), 2.0f);
-        if (muted && available) target->DrawLine({x - 15, 77}, {x + 15, 106}, brush.Get(), 2.4f);
+        ui_pixels::line(target.Get(), {x - 10, 90}, {x - 10, 95}, brush.Get(), 2.0f);
+        ui_pixels::line(target.Get(), {x + 10, 90}, {x + 10, 95}, brush.Get(), 2.0f);
+        ui_pixels::line(target.Get(), {x - 10, 95}, {x - 6, 101}, brush.Get(), 2.0f);
+        ui_pixels::line(target.Get(), {x + 10, 95}, {x + 6, 101}, brush.Get(), 2.0f);
+        ui_pixels::line(target.Get(), {x - 6, 101}, {x + 6, 101}, brush.Get(), 2.0f);
+        ui_pixels::line(target.Get(), {x, 101}, {x, 108}, brush.Get(), 2.0f);
+        if (muted && available) ui_pixels::line(target.Get(), {x - 15, 77}, {x + 15, 106}, brush.Get(), 2.4f);
         detailFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         text(!available ? L"Kein Mikrofon" : muted ? L"Mikrofon stumm" : L"Mikrofon an",
              detailFormat.Get(), {28, 140, 138, 161}, palette::foreground);
@@ -903,7 +917,7 @@ private:
                 target->FillRoundedRectangle(D2D1::RoundedRect(box, 8, 8), brush.Get());
                 target->PopAxisAlignedClip();
                 brush->SetColor(D2D1::ColorF(palette::foreground));
-                target->FillRectangle({box.left + 7, box.bottom - 4,
+                ui_pixels::fill(target.Get(), {box.left + 7, box.bottom - 4,
                     std::lerp(box.left + 7, box.right - 7, portion), box.bottom - 2}, brush.Get());
             }
             text(heading, detailFormat.Get(), {box.left + 10, box.top + 2, box.right - 20, box.top + 17},
@@ -973,7 +987,7 @@ private:
             const float zoom = std::min(200.0f / frameWidth, 129.0f / frameHeight);
             const float w = frameWidth * zoom / 2;
             const float h = frameHeight * zoom / 2;
-            target->DrawBitmap(cameraBitmap.Get(), {556 - w, 100 - h, 556 + w, 100 + h});
+            ui_pixels::image(target.Get(), cameraBitmap.Get(), {556 - w, 100 - h, 556 + w, 100 + h});
         } else {
             const bool failed = call.cameraStatus() == CallDevices::CameraStatus::Failed;
             text(failed ? L"Kamera nicht verf\u00FCgbar oder belegt." : L"Kamera wird gestartet \u2026",
@@ -1100,10 +1114,10 @@ private:
         const auto metric = [&](float y, std::wstring_view name, int value) {
             text(name, detailFormat.Get(), {247, y - 6, 281, y + 10}, palette::secondary);
             brush->SetColor(D2D1::ColorF(palette::track));
-            target->FillRectangle({283, y - 1, 381, y + 2}, brush.Get());
+            ui_pixels::fill(target.Get(), {283, y - 1, 381, y + 2}, brush.Get());
             if (value >= 0) {
                 brush->SetColor(D2D1::ColorF(palette::foreground));
-                target->FillRectangle({283, y - 1, 283 + 0.98f * static_cast<float>(value), y + 2},
+                ui_pixels::fill(target.Get(), {283, y - 1, 283 + 0.98f * static_cast<float>(value), y + 2},
                                       brush.Get());
             }
             const auto shown = value >= 0 ? std::to_wstring(value) + L" %" : std::wstring(L"\u2013");
@@ -1161,7 +1175,7 @@ private:
                     const float h = entry.height * zoom;
                     const float x = centerX(box) - w / 2;
                     const float y = 104 - h / 2;
-                    target->DrawBitmap(cached.bitmap.Get(), D2D1::RectF(x, y, x + w, y + h));
+                    ui_pixels::image(target.Get(), cached.bitmap.Get(), D2D1::RectF(x, y, x + w, y + h));
                 }
             } else {
                 text(kind, detailFormat.Get(), D2D1::RectF(box.left + 9, 79, box.right - 9, 96),
@@ -1195,15 +1209,15 @@ private:
             brush->SetColor(D2D1::ColorF(palette::background));
             target->DrawRoundedRectangle(D2D1::RoundedRect(
                 D2D1::RectF(211, 47, 218, 59), 1.4f, 1.4f), brush.Get(), 1.1f);
-            target->DrawLine({213, 56.5f}, {216, 56.5f}, brush.Get(), 1.0f);
+            ui_pixels::line(target.Get(), {213, 56.5f}, {216, 56.5f}, brush.Get(), 1.0f);
         }
         if (!files.empty()) {
             brush->SetColor(D2D1::ColorF(palette::secondary));
             const float x = centerX(clearShelf);
             target->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 5, 48, x + 5, 59),
                                          1, 1), brush.Get(), 1.2f);
-            target->DrawLine({x - 7, 48}, {x + 7, 48}, brush.Get(), 1.2f);
-            target->DrawLine({x - 2, 45.5f}, {x + 2, 45.5f}, brush.Get(), 1.2f);
+            ui_pixels::line(target.Get(), {x - 7, 48}, {x + 7, 48}, brush.Get(), 1.2f);
+            ui_pixels::line(target.Get(), {x - 2, 45.5f}, {x + 2, 45.5f}, brush.Get(), 1.2f);
         }
         if (incoming || files.empty()) {
             brush->SetColor(D2D1::ColorF(incoming ? palette::foreground : palette::border));
@@ -1231,8 +1245,8 @@ private:
             brush->SetColor(D2D1::ColorF(palette::selected));
             target->FillEllipse(D2D1::Ellipse({x, y}, 8, 8), brush.Get());
             brush->SetColor(D2D1::ColorF(palette::secondary));
-            target->DrawLine({x - 2.4f, y - 2.4f}, {x + 2.4f, y + 2.4f}, brush.Get(), 1.1f);
-            target->DrawLine({x - 2.4f, y + 2.4f}, {x + 2.4f, y - 2.4f}, brush.Get(), 1.1f);
+            ui_pixels::line(target.Get(), {x - 2.4f, y - 2.4f}, {x + 2.4f, y + 2.4f}, brush.Get(), 1.1f);
+            ui_pixels::line(target.Get(), {x - 2.4f, y + 2.4f}, {x + 2.4f, y - 2.4f}, brush.Get(), 1.1f);
         }
     }
 
@@ -1246,9 +1260,10 @@ private:
         text(L"Handy-Transfer", artistFormat.Get(), {455, 12, 604, 32}, palette::foreground);
         label(closePhone, L"\u00D7", true);
         if (share.active()) {
-            constexpr float module = 4;
-            constexpr float x = 468, y = 39, quiet = 4 * module;
-            constexpr float size = PhoneShare::qrSize * module + 2 * quiet;
+            const ui_pixels::Grid grid(target.Get());
+            const float module = grid.x(4) - grid.x(0);
+            const float x = grid.x(468), y = grid.y(39), quiet = 4 * module;
+            const float size = PhoneShare::qrSize * module + 2 * quiet;
             brush->SetColor(D2D1::ColorF(0xFFFFFF));
             target->FillRectangle({x, y, x + size, y + size}, brush.Get());
             const auto previous = target->GetAntialiasMode();
@@ -1351,18 +1366,18 @@ private:
             brush->SetColor(D2D1::ColorF(palette::foreground));
             if (picture) {
                 target->FillEllipse(D2D1::Ellipse({x + 10, y - 9}, 4, 4), brush.Get());
-                target->DrawLine({x - 20, y + 14}, {x - 8, y + 1}, brush.Get(), 2);
-                target->DrawLine({x - 8, y + 1}, {x + 2, y + 10}, brush.Get(), 2);
-                target->DrawLine({x + 2, y + 10}, {x + 9, y + 4}, brush.Get(), 2);
-                target->DrawLine({x + 9, y + 4}, {x + 19, y + 14}, brush.Get(), 2);
+                ui_pixels::line(target.Get(), {x - 20, y + 14}, {x - 8, y + 1}, brush.Get(), 2);
+                ui_pixels::line(target.Get(), {x - 8, y + 1}, {x + 2, y + 10}, brush.Get(), 2);
+                ui_pixels::line(target.Get(), {x + 2, y + 10}, {x + 9, y + 4}, brush.Get(), 2);
+                ui_pixels::line(target.Get(), {x + 9, y + 4}, {x + 19, y + 14}, brush.Get(), 2);
             } else {
                 for (float offset : {-19.0f, -7.0f, 5.0f, 17.0f}) {
-                    target->FillRectangle(D2D1::RectF(x + offset, y - 25, x + offset + 5, y - 23), brush.Get());
-                    target->FillRectangle(D2D1::RectF(x + offset, y + 21, x + offset + 5, y + 23), brush.Get());
+                    ui_pixels::fill(target.Get(), D2D1::RectF(x + offset, y - 25, x + offset + 5, y - 23), brush.Get());
+                    ui_pixels::fill(target.Get(), D2D1::RectF(x + offset, y + 21, x + offset + 5, y + 23), brush.Get());
                 }
-                target->DrawLine({x - 4, y - 6}, {x + 6, y}, brush.Get(), 2);
-                target->DrawLine({x + 6, y}, {x - 4, y + 6}, brush.Get(), 2);
-                target->DrawLine({x - 4, y + 6}, {x - 4, y - 6}, brush.Get(), 2);
+                ui_pixels::line(target.Get(), {x - 4, y - 6}, {x + 6, y}, brush.Get(), 2);
+                ui_pixels::line(target.Get(), {x + 6, y}, {x - 4, y + 6}, brush.Get(), 2);
+                ui_pixels::line(target.Get(), {x - 4, y + 6}, {x - 4, y - 6}, brush.Get(), 2);
             }
             return;
         }
@@ -1372,11 +1387,11 @@ private:
             for (int tooth = 0; tooth < 5; ++tooth) {
                 const float left = x + (tooth % 2 ? 0.0f : -4.0f);
                 const float top = y - 20 + 4.0f * static_cast<float>(tooth);
-                target->FillRectangle(D2D1::RectF(left, top, left + 4, top + 2), brush.Get());
+                ui_pixels::fill(target.Get(), D2D1::RectF(left, top, left + 4, top + 2), brush.Get());
             }
         } else {
             for (float line : {y - 16, y - 10, y - 4}) {
-                target->DrawLine({x - 17, line}, {x + 14, line}, brush.Get(), 1.5f);
+                ui_pixels::line(target.Get(), {x - 17, line}, {x + 14, line}, brush.Get(), 1.5f);
             }
         }
         std::wstring_view type = file.type;
@@ -1387,7 +1402,7 @@ private:
     }
 
     void drawMedia(const Media& media, double expansion, std::optional<double> scrub,
-                   std::optional<Media::Action> hovered, const Appearance& appearance) {
+                   const std::array<float, 3>& hover, const Appearance& appearance) {
         const auto cover = media.cover();
         if (cover != bitmapSource) {
             coverBitmap.Reset();
@@ -1418,18 +1433,18 @@ private:
                 const float fit = 78.0f / static_cast<float>(std::max(cover->width, cover->height));
                 const float halfW = static_cast<float>(cover->width) * fit / 2.0f;
                 const float halfH = static_cast<float>(cover->height) * fit / 2.0f;
-                target->DrawBitmap(coverBitmap.Get(), D2D1::RectF(
+                ui_pixels::image(target.Get(), coverBitmap.Get(), D2D1::RectF(
                     69 - halfW, 88 - halfH, 69 + halfW, 88 + halfH));
             }
             text(media.title(), trackFormat.Get(), D2D1::RectF(126, 49, 432, 75), palette::foreground);
             text(media.artist(), artistFormat.Get(), D2D1::RectF(126, 84, 298, 107), palette::secondary);
             using Action = Media::Action;
             skipButton(previousButton, previousIcon.Get(), -1, media.enabled(Action::Previous),
-                       hovered == Action::Previous);
-            playButton(media.playing(), media.enabled(Action::Toggle), hovered == Action::Toggle,
+                       hover[0]);
+            playButton(media.playing(), media.enabled(Action::Toggle), hover[1],
                        appearance.surface == Appearance::Surface::Glass);
             skipButton(nextButton, nextIcon.Get(), 1, media.enabled(Action::Next),
-                       hovered == Action::Next);
+                       hover[2]);
             if (const auto value = media.progress()) {
                 brush->SetColor(D2D1::ColorF(palette::track));
                 constexpr float line = (seekArea.top + seekArea.bottom) / 2;
@@ -1439,7 +1454,7 @@ private:
                 const double fraction = scrub.value_or(*value);
                 const auto right = std::lerp(seekArea.left, seekArea.right, static_cast<float>(fraction));
                 brush->SetColor(D2D1::ColorF(palette::foreground));
-                target->FillRectangle(D2D1::RectF(seekArea.left, line - 1.5f, right, line + 1.5f),
+                ui_pixels::fill(target.Get(), D2D1::RectF(seekArea.left, line - 1.5f, right, line + 1.5f),
                                       brush.Get());
                 if (media.enabled(Action::Seek)) {
                     target->FillEllipse(D2D1::Ellipse({right, line}, 3.5f, 3.5f), brush.Get());
@@ -1476,12 +1491,12 @@ private:
             const float fit = 20.0f / static_cast<float>(std::max(cover->width, cover->height));
             const float halfW = static_cast<float>(cover->width) * fit / 2;
             const float halfH = static_cast<float>(cover->height) * fit / 2;
-            target->DrawBitmap(coverBitmap.Get(), D2D1::RectF(23 - halfW, 16 - halfH,
+            ui_pixels::image(target.Get(), coverBitmap.Get(), D2D1::RectF(23 - halfW, 16 - halfH,
                                                             23 + halfW, 16 + halfH));
         } else {
             brush->SetColor(D2D1::ColorF(palette::foreground));
-            target->DrawLine({24, 18}, {24, 11}, brush.Get(), 1.4f);
-            target->DrawLine({24, 11}, {27, 12}, brush.Get(), 1.4f);
+            ui_pixels::line(target.Get(), {24, 18}, {24, 11}, brush.Get(), 1.4f);
+            ui_pixels::line(target.Get(), {24, 11}, {27, 12}, brush.Get(), 1.4f);
             target->FillEllipse(D2D1::Ellipse({22, 19}, 2.7f, 1.9f), brush.Get());
         }
         const auto elapsed = playing ?
@@ -1496,7 +1511,7 @@ private:
                 if (bars) {
                     target->FillEllipse(D2D1::Ellipse({x, 16}, radius, radius), brush.Get());
                 } else {
-                    target->FillRectangle({x - radius, 21 - markWidth, x + radius, 21}, brush.Get());
+                    ui_pixels::fill(target.Get(), {x - radius, 21 - markWidth, x + radius, 21}, brush.Get());
                 }
                 continue;
             }
@@ -1511,7 +1526,7 @@ private:
             const int cells = 3 + static_cast<int>(std::round(2 * wave));
             for (int cell = 0; cell < cells; ++cell) {
                 const float bottom = 21.0f - 3.2f * static_cast<float>(cell);
-                target->FillRectangle({x - radius, bottom - markWidth, x + radius, bottom}, brush.Get());
+                ui_pixels::fill(target.Get(), {x - radius, bottom - markWidth, x + radius, bottom}, brush.Get());
             }
         }
     }
@@ -1538,15 +1553,15 @@ private:
         constexpr float x = 169;
         brush->SetColor(D2D1::ColorF(palette::secondary));
         target->DrawRectangle(D2D1::RectF(x - 5, y - 2, x - 2, y + 2), brush.Get(), 1.2f);
-        target->DrawLine({x - 2, y - 2}, {x + 2, y - 5}, brush.Get(), 1.2f);
-        target->DrawLine({x + 2, y - 5}, {x + 2, y + 5}, brush.Get(), 1.2f);
-        target->DrawLine({x + 2, y + 5}, {x - 2, y + 2}, brush.Get(), 1.2f);
+        ui_pixels::line(target.Get(), {x - 2, y - 2}, {x + 2, y - 5}, brush.Get(), 1.2f);
+        ui_pixels::line(target.Get(), {x + 2, y - 5}, {x + 2, y + 5}, brush.Get(), 1.2f);
+        ui_pixels::line(target.Get(), {x + 2, y + 5}, {x - 2, y + 2}, brush.Get(), 1.2f);
         if (volume.muted()) {
-            target->DrawLine({x + 5, y - 2}, {x + 9, y + 2}, brush.Get(), 1.2f);
-            target->DrawLine({x + 5, y + 2}, {x + 9, y - 2}, brush.Get(), 1.2f);
+            ui_pixels::line(target.Get(), {x + 5, y - 2}, {x + 9, y + 2}, brush.Get(), 1.2f);
+            ui_pixels::line(target.Get(), {x + 5, y + 2}, {x + 9, y - 2}, brush.Get(), 1.2f);
         } else {
-            target->DrawLine({x + 5, y - 2}, {x + 5, y + 2}, brush.Get(), 1.2f);
-            target->DrawLine({x + 8, y - 3}, {x + 8, y + 3}, brush.Get(), 1.2f);
+            ui_pixels::line(target.Get(), {x + 5, y - 2}, {x + 5, y + 2}, brush.Get(), 1.2f);
+            ui_pixels::line(target.Get(), {x + 8, y - 3}, {x + 8, y + 3}, brush.Get(), 1.2f);
         }
         brush->SetColor(D2D1::ColorF(palette::track));
         target->FillRoundedRectangle(D2D1::RoundedRect(
@@ -1580,6 +1595,9 @@ private:
             return false;
         }
 
+        target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         info.bmiHeader.biWidth = width;
@@ -1612,6 +1630,7 @@ private:
         for (auto& icon : launcherIcons) icon.bitmap.Reset();
         for (auto& item : clipboardBitmaps) item = {};
         brush.Reset();
+        contentLayer.Reset();
         target.Reset();
         bitmap.Reset();
         if (previousBitmap) SelectObject(dc, previousBitmap);
@@ -1642,10 +1661,11 @@ private:
         ComPtr<ID2D1Bitmap> bitmap;
     };
     ClipboardBitmap clipboardBitmaps[clipboardSlots];
+    ComPtr<ID2D1Layer> contentLayer;
     ComPtr<ID2D1Bitmap> coverBitmap;
     ComPtr<ID2D1LinearGradientBrush> glassBrush;
     ComPtr<ID2D1BitmapBrush> liveGlassBrush;
-    glass::Backdrop liveGlass;
+    glass::AsyncBackdrop liveGlass;
     RECT glassBounds{};
     ComPtr<ID2D1LinearGradientBrush> rimBrush;
     unsigned glassColor{};
@@ -1790,25 +1810,40 @@ private:
         const bool showLyrics = lyricsOpen && mediaExpanded;
         const bool showCamera = cameraOpen && callActive;
         const int railWidth = showPhone ? phoneWidth : showLyrics ? lyricsWidth : showCamera ? cameraWidth : 0;
-        const int targetWidth = expandedWidth + railWidth;
         const int targetHeight = showPhone ? phoneHeight : showLyrics ? lyricsHeight :
             showCamera ? cameraHeight : expandedHeight;
+        const auto now = Clock::now();
+        railMotion.moveTo(railWidth, now, std::chrono::milliseconds(160));
+        heightMotion.moveTo(targetHeight, now, std::chrono::milliseconds(160));
+        const double drawnRail = railMotion.value(now);
+        const double drawnHeight = heightMotion.value(now);
+        const double deviceScale = dpi / 96.0;
         const SIZE size{
-            std::lround(std::lerp(static_cast<double>(pixels(156)),
-                                 static_cast<double>(pixels(targetWidth)), progress)),
-            std::lround(std::lerp(static_cast<double>(pixels(32)),
-                                 static_cast<double>(pixels(targetHeight)), progress))
+            std::lround(deviceScale * std::lerp(156.0, expandedWidth + drawnRail, progress)),
+            std::lround(deviceScale * std::lerp(32.0, drawnHeight, progress))
         };
-        const LONG extra = std::lround(pixels(railWidth) * progress);
+        const LONG extra = std::lround(deviceScale * drawnRail * progress);
         const LONG centered = anchor.left + (anchor.right - anchor.left - size.cx - extra) / 2;
         const LONG left = std::clamp(centered, anchor.left, std::max(anchor.left, anchor.right - size.cx));
+        const int tab = incoming || shelfOpen ? 1 : clipboardOpen ? 2 : widgetsOpen ? 3 :
+                        controlsOpen ? 4 : launcherOpen ? 5 : callOpen ? 6 : 0;
+        if (std::exchange(paintedTab, tab) != tab && progress == 1.0) {
+            tabMotion.reset(0.55);
+            tabMotion.moveTo(1.0, now, std::chrono::milliseconds(105));
+        }
+        constexpr Media::Action actions[]{Media::Action::Previous, Media::Action::Toggle, Media::Action::Next};
+        std::array<float, 3> hover{};
+        for (size_t i = 0; i < hover.size(); ++i) {
+            hoverMotion[i].moveTo(hovered == actions[i] ? 1.0 : 0.0, now, std::chrono::milliseconds(85));
+            hover[i] = static_cast<float>(hoverMotion[i].value(now));
+        }
         auto appearance = settings.appearance();
         if (solidRenderFallback) appearance.surface = Appearance::Surface::Solid;
         const POINT position{left, anchor.top + (appearance.shape == Appearance::Shape::Island ? pixels(8) : 0)};
         return surface.draw(hwnd, position, size,
-                            {pixels(targetWidth), pixels(targetHeight)},
+                            {std::max(pixels(expandedWidth + railWidth), size.cx), std::max(pixels(targetHeight), size.cy)},
                             manual && GetForegroundWindow() == hwnd, media, progress,
-                            static_cast<float>(dpi) / 96.0f, scrub, hovered,
+                            static_cast<float>(dpi) / 96.0f, scrub, hover, static_cast<float>(tabMotion.value(now)),
                             shelf, firstFile, shelfOpen, incoming, volume, clipboard,
                             clipboardOpen, clipFilter, firstClip, clipStatus, widgetsOpen, widgets,
                             phoneShare, phonePanel, controlsOpen, controls, brightnessPreview,
@@ -2081,8 +2116,19 @@ private:
     }
 
     void redraw() {
+        if (!closing && !retryRender) InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void paintNotch() {
+        PAINTSTRUCT paint{};
+        BeginPaint(hwnd, &paint);
+        EndPaint(hwnd, &paint);
         if (layoutPending || retryRender || closing) return;
         if (render()) {
+            syncMotionTimer();
+            if (openViewPending && fullyOpen()) {
+                openViewPending = !PostMessageW(hwnd, openViewMessage, 0, 0);
+            }
             renderFailures = 0;
             return;
         }
@@ -2093,6 +2139,8 @@ private:
             syncGlassTimer();
         }
         surface.discardRenderResources();
+        if (animationRunning) KillTimer(hwnd, animationTimer);
+        animationRunning = false;
         // Keep the last composed frame visible while the render target is rebuilt.
         retryRender = SetTimer(hwnd, renderRetryTimer, 50u << renderFailures, nullptr) != 0;
     }
@@ -2126,36 +2174,54 @@ private:
         redraw();
     }
 
+    bool motionActive() const {
+        const auto now = Clock::now();
+        return progress != goal || railMotion.active(now) || heightMotion.active(now) ||
+            tabMotion.active(now) || std::ranges::any_of(hoverMotion, [now](const auto& motion) {
+                return motion.active(now);
+            });
+    }
+
+    void syncMotionTimer() {
+        if (!motionActive()) {
+            if (animationRunning) KillTimer(hwnd, animationTimer);
+            animationRunning = false;
+            return;
+        }
+        if (animationRunning) return;
+        animationRunning = SetTimer(hwnd, animationTimer, 15, nullptr) != 0;
+        if (!animationRunning) {
+            opening.finish();
+            railMotion.finish();
+            heightMotion.finish();
+            tabMotion.finish();
+            for (auto& motion : hoverMotion) motion.finish();
+            tick();
+        }
+    }
+
     void animateTo(double destination) {
         if (goal == destination) return;
-        start = progress;
         goal = destination;
+        opening.moveTo(goal, Clock::now(), std::chrono::milliseconds(goal == 1.0 ? 185 : 155));
+        openViewPending = goal == 1.0;
         updateCompactMediaTimer();
-        syncMediaView();
-        if (goal == 1.0 && shelfOpen && !incoming) shelf.validate();
         if (goal == 0.0) {
+            syncMediaView();
             scrub.reset();
             pressed.reset();
             hovered.reset();
             shelfDown.reset();
             stopProgressTimer();
         }
-        started = Clock::now();
-        if (!SetTimer(hwnd, animationTimer, 15, nullptr)) {
-            progress = goal;
-            updateProgressTimer();
-            updateCompactMediaTimer();
-            redraw();
-        }
+        syncMotionTimer();
+        redraw();
     }
 
     void tick() {
-        const double elapsed = std::chrono::duration<double, std::milli>(
-            Clock::now() - started).count();
-        const double t = std::clamp(elapsed / 180.0, 0.0, 1.0);
-        progress = std::lerp(start, goal, t * t * (3.0 - 2.0 * t));
-        if (t >= 1.0) {
-            KillTimer(hwnd, animationTimer);
+        const double before = progress;
+        progress = opening.value(Clock::now());
+        if (before != progress && progress == goal) {
             updateProgressTimer();
             updateCompactMediaTimer();
         }
@@ -2794,6 +2860,9 @@ private:
 
     LRESULT handle(UINT message, WPARAM wp, LPARAM lp) {
         switch (message) {
+        case WM_PAINT:
+            paintNotch();
+            return 0;
         case WM_NCHITTEST:
             if (renderFailures) return HTTRANSPARENT;
             break;
@@ -2889,11 +2958,12 @@ private:
             if (wp == renderRetryTimer) {
                 KillTimer(hwnd, renderRetryTimer);
                 retryRender = false;
-                redraw();
+                tick();
                 return 0;
             }
             if (wp == gameStripTimer && gameStripRunning) gameStrip.update(appInstance, hwnd);
-            if (wp == glassTimer && glassTimerRunning && IsWindowVisible(hwnd) && surface.refreshGlass(dpi)) redraw();
+            if (wp == glassTimer && glassTimerRunning && !motionActive() &&
+                IsWindowVisible(hwnd) && surface.refreshGlass(dpi)) redraw();
             if (wp == desktopClockTimer) refreshDesktopClock();
             if (wp == meterTimer && callActive) {
                 call.sample();
@@ -2995,6 +3065,13 @@ private:
             // Render after activation has finished, and never during window creation.
             if (manual) PostMessageW(hwnd, redrawMessage, 0, 0);
             break;
+        case openViewMessage:
+            if (fullyOpen() && !closing) {
+                syncMediaView();
+                if (shelfOpen && !incoming) shelf.validate();
+                redraw();
+            }
+            return 0;
         case redrawMessage:
             redraw();
             return 0;
@@ -3133,9 +3210,14 @@ private:
     bool glassTimerRunning{};
     bool gameStripRunning{};
     double progress{};
-    double start{};
     double goal{};
-    Clock::time_point started{};
+    bool animationRunning{}, openViewPending{};
+    int paintedTab{};
+    ui_motion::Tween opening;
+    ui_motion::Tween railMotion;
+    ui_motion::Tween heightMotion{expandedHeight};
+    ui_motion::Tween tabMotion{1.0};
+    ui_motion::Tween hoverMotion[3];
 };
 } // namespace
 

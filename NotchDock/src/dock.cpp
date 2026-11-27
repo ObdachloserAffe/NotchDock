@@ -1,3 +1,5 @@
+#include "ui_motion.h"
+#include "ui_pixels.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -45,6 +47,7 @@ constexpr UINT_PTR menuTimer = 2;
 constexpr UINT_PTR previewTimer = 3;
 constexpr UINT_PTR previewLeaveTimer = 4;
 constexpr UINT_PTR previewCaptureTimer = 5;
+constexpr UINT_PTR hoverMotionTimer = 6;
 constexpr UINT peekPositionFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
 constexpr wchar_t previewClass[] = L"NotchDock.DockPreview";
 constexpr float dockHeight = 48;
@@ -256,6 +259,25 @@ struct Dock::State {
     bool pending{};
     bool expanded{};
     int hovered = -1;
+    int fadingHover = -1;
+    bool trackingHover{};
+    ui_motion::Tween hoverIn, hoverOut;
+
+    void setHovered(int next) {
+        if (next == hovered) return;
+        const auto now = ui_motion::Clock::now();
+        fadingHover = hovered;
+        hoverOut.reset(hoverIn.value(now));
+        hoverOut.moveTo(0.0, now, std::chrono::milliseconds(80));
+        hovered = next;
+        hoverIn.reset(0.0);
+        hoverIn.moveTo(next >= 0 ? 1.0 : 0.0, now, std::chrono::milliseconds(80));
+        if (!SetTimer(window, hoverMotionTimer, 15, nullptr)) {
+            hoverIn.finish();
+            hoverOut.finish();
+        }
+        InvalidateRect(window, nullptr, FALSE);
+    }
     std::optional<Button> pressed;
     RECT bounds{};
     RECT originalWorkArea{};
@@ -452,13 +474,23 @@ struct Dock::State {
         network = networkStatus();
     }
 
-    int pixels(float dips) const { return MulDiv(static_cast<int>(dips), static_cast<int>(dpi), 96); }
+    int pixels(float dips) const { return static_cast<int>(std::lround(dips * dpi / 96.0f)); }
 
-    void shapeWindow(int width, int height) {
-        const int shoulder = pixels(shoulderWidth);
-        const int radius = pixels(12);
+    std::vector<unsigned char> glassShape;
+    std::vector<unsigned> glassPane;
+    std::unique_ptr<glass::Frame> glassFrame;
+    SIZE glassFrameSize{};
+    uint64_t glassPaneVersion{};
+    unsigned glassPaneBase{};
+    bool glassPaneHasBackdrop{};
+
+    HRGN dockRegion(int width, int height, int samples) const {
+        width *= samples;
+        height *= samples;
+        const int shoulder = samples * pixels(shoulderWidth);
+        const int radius = samples * pixels(12);
         const HDC dc = CreateCompatibleDC(nullptr);
-        if (!dc) return;
+        if (!dc) return nullptr;
         BeginPath(dc);
         MoveToEx(dc, shoulder + radius, 0, nullptr);
         LineTo(dc, width - shoulder - radius, 0);
@@ -488,7 +520,35 @@ struct Dock::State {
         EndPath(dc);
         const HRGN region = PathToRegion(dc);
         DeleteDC(dc);
-        if (region && !SetWindowRgn(window, region, TRUE)) DeleteObject(region);
+        return region;
+    }
+
+    void shapeWindow(int width, int height) {
+        glassShape.clear();
+        glassPane.clear();
+        if (width <= 0 || height <= 0) return;
+        if (appearance.surface == Appearance::Surface::Glass) {
+            constexpr int samples = 4;
+            if (const auto region = dockRegion(width, height, samples)) {
+                glassShape.resize(static_cast<size_t>(width) * height, 255);
+                const int straight = pixels(shoulderWidth) + pixels(12);
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        if (x >= straight && x < width - straight) continue;
+                        unsigned hits = 0;
+                        for (int sy = 0; sy < samples; ++sy)
+                            for (int sx = 0; sx < samples; ++sx)
+                                hits += PtInRegion(region, x * samples + sx, y * samples + sy) != FALSE;
+                        glassShape[static_cast<size_t>(y) * width + x] = static_cast<unsigned char>((hits * 255 + 8) / 16);
+                    }
+                }
+                DeleteObject(region);
+                SetWindowRgn(window, nullptr, TRUE);
+                return;
+            }
+        }
+        if (const auto region = dockRegion(width, height, 1))
+            if (!SetWindowRgn(window, region, TRUE)) DeleteObject(region);
     }
 
     void layout() {
@@ -848,10 +908,12 @@ struct Dock::State {
         target.Reset();
         solidTarget.Reset();
         glassBitmap.Reset();
+        glassFrame.reset();
+        glassPane.clear();
     }
 
     void drawText(std::wstring_view text, IDWriteTextFormat* style, D2D1_RECT_F box) {
-        target->DrawText(text.data(), static_cast<UINT32>(text.size()), style, box, brush.Get(),
+        target->DrawText(text.data(), static_cast<UINT32>(text.size()), style, ui_pixels::Grid(target.Get()).origin(box), brush.Get(),
                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
@@ -907,8 +969,8 @@ struct Dock::State {
         } else {
             const float direction = action == Action::Back || (action == Action::Expand && expanded)
                 ? -1.0f : 1.0f;
-            target->DrawLine({x - 2 * direction, y - 3}, {x + direction, y}, brush.Get(), 1.3f);
-            target->DrawLine({x + direction, y}, {x - 2 * direction, y + 3}, brush.Get(), 1.3f);
+            ui_pixels::line(target.Get(), {x - 2 * direction, y - 3}, {x + direction, y}, brush.Get(), 1.3f);
+            ui_pixels::line(target.Get(), {x + direction, y}, {x - 2 * direction, y + 3}, brush.Get(), 1.3f);
         }
     }
 
@@ -917,11 +979,11 @@ struct Dock::State {
         if (network == Network::Ethernet) {
             target->DrawRoundedRectangle(D2D1::RoundedRect(
                 {x - 7, y - 5, x + 7, y + 5}, 1.5f, 1.5f), brush.Get(), 1.25f);
-            target->DrawLine({x - 3, y + 5}, {x - 3, y + 2}, brush.Get(), 1.25f);
-            target->DrawLine({x - 3, y + 2}, {x + 3, y + 2}, brush.Get(), 1.25f);
-            target->DrawLine({x + 3, y + 2}, {x + 3, y + 5}, brush.Get(), 1.25f);
+            ui_pixels::line(target.Get(), {x - 3, y + 5}, {x - 3, y + 2}, brush.Get(), 1.25f);
+            ui_pixels::line(target.Get(), {x - 3, y + 2}, {x + 3, y + 2}, brush.Get(), 1.25f);
+            ui_pixels::line(target.Get(), {x + 3, y + 2}, {x + 3, y + 5}, brush.Get(), 1.25f);
             for (float pin : {-3.0f, 0.0f, 3.0f}) {
-                target->DrawLine({x + pin, y - 4}, {x + pin, y - 1}, brush.Get(), 1.0f);
+                ui_pixels::line(target.Get(), {x + pin, y - 4}, {x + pin, y - 1}, brush.Get(), 1.0f);
             }
         } else if (network == Network::Wifi) {
             for (int band = 0; band < 3; ++band) {
@@ -932,13 +994,13 @@ struct Dock::State {
                         const float t = static_cast<float>(at - 3) / 3;
                         return D2D1::Point2F(x + t * span, top + 0.38f * span * t * t);
                     };
-                    target->DrawLine(point(segment), point(segment + 1), brush.Get(), 1.25f);
+                    ui_pixels::line(target.Get(), point(segment), point(segment + 1), brush.Get(), 1.25f);
                 }
             }
             target->FillEllipse(D2D1::Ellipse({x, y + 4.5f}, 1.2f, 1.2f), brush.Get());
         } else {
             target->DrawEllipse(D2D1::Ellipse({x, y}, 6.5f, 6.5f), brush.Get(), 1.25f);
-            target->DrawLine({x - 4.5f, y + 4.5f}, {x + 4.5f, y - 4.5f}, brush.Get(), 1.25f);
+            ui_pixels::line(target.Get(), {x - 4.5f, y + 4.5f}, {x + 4.5f, y - 4.5f}, brush.Get(), 1.25f);
         }
     }
 
@@ -946,36 +1008,66 @@ struct Dock::State {
         RECT client{};
         GetClientRect(window, &client);
         const int width = client.right, height = client.bottom;
-        glass::Frame frame(width, height);
+        if (width <= 0 || height <= 0) return;
+        if (!glassFrame || glassFrameSize.cx != width || glassFrameSize.cy != height) {
+            glassFrame = std::make_unique<glass::Frame>(width, height);
+            glassFrameSize = {width, height};
+            glassPane.clear();
+        }
+        auto& frame = *glassFrame;
         const WICRect area{0, 0, width, height};
         if (!frame.pixels || FAILED(glassBitmap->CopyPixels(&area, width * 4, width * height * 4,
             reinterpret_cast<BYTE*>(frame.pixels)))) return;
-        const HRGN shape = CreateRectRgn(0, 0, 0, 0);
-        const bool hasShape = shape && GetWindowRgn(window, shape) != ERROR;
+        const bool hasBackdrop = liveGlass.ready(window);
+        const auto version = liveGlass.version();
+        const auto base = appearance.backgroundColor();
+        const auto count = static_cast<size_t>(width) * height;
+        if (glassPane.size() != count || glassPaneVersion != version || glassPaneBase != base ||
+            glassPaneHasBackdrop != hasBackdrop) {
+            buildGlassPane(width, height, hasBackdrop);
+            glassPaneVersion = version;
+            glassPaneBase = base;
+            glassPaneHasBackdrop = hasBackdrop;
+        }
+        const bool masked = glassShape.size() == count;
+        for (size_t i = 0; i < count; ++i) {
+            const unsigned outer = masked ? glassShape[i] : 255;
+            frame.pixels[i] = glass::coverage(glass::over(frame.pixels[i], glassPane[i]), outer);
+        }
+        frame.present(window);
+    }
+
+    void buildGlassPane(int width, int height, bool hasBackdrop) {
+        glassPane.resize(static_cast<size_t>(width) * height);
+        const bool hasShape = glassShape.size() == static_cast<size_t>(width) * height;
+        const auto coverageAt = [&](int x, int y) -> unsigned {
+            if (x < 0 || x >= width || y < 0 || y >= height) return 0;
+            return hasShape ? glassShape[static_cast<size_t>(y) * width + x] : 255;
+        };
         const int edge = std::max(1, pixels(1.0f));
         glass::Stop stops[5];
         glass::surfaceStops(appearance.backgroundColor(), stops);
-        const bool hasBackdrop = liveGlass.ready(window);
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
-                auto& color = frame.pixels[y * width + x];
-                if (hasShape && !PtInRegion(shape, x, y)) {
+                auto& color = glassPane[static_cast<size_t>(y) * width + x];
+                const auto outer = coverageAt(x, y);
+                if (!outer) {
                     color = 0;
                     continue;
                 }
                 auto pane = glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
                     width * 0.25f, static_cast<float>(height));
                 if (hasBackdrop) pane = glass::over(pane, liveGlass.sample(x, y, width, height));
-                if (hasShape && (!PtInRegion(shape, x - edge, y) || !PtInRegion(shape, x + edge, y) ||
-                                 !PtInRegion(shape, x, y - edge) || !PtInRegion(shape, x, y + edge))) {
-                    pane = glass::over(glass::pixel(glass::rimStops, static_cast<float>(x),
-                        static_cast<float>(y), width * 0.48f, static_cast<float>(height)), pane);
+                const auto inner = std::min({outer, coverageAt(x - edge, y), coverageAt(x + edge, y),
+                                              coverageAt(x, y - edge), coverageAt(x, y + edge)});
+                if (inner < outer) {
+                    const auto rim = glass::pixel(glass::rimStops, static_cast<float>(x),
+                        static_cast<float>(y), width * 0.48f, static_cast<float>(height));
+                    pane = glass::over(glass::coverage(rim, (outer - inner) * 255 / outer), pane);
                 }
-                color = glass::over(color, pane);
+                color = pane;
             }
         }
-        if (shape) DeleteObject(shape);
-        frame.present(window);
     }
 
     void paint() {
@@ -987,8 +1079,14 @@ struct Dock::State {
             const auto base = appearance.backgroundColor();
             const auto accent = appearance.accentColor();
             const bool glassMode = appearance.surface == Appearance::Surface::Glass;
+            target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            target->SetTextAntialiasMode(glassMode ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE :
+                                                   D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             target->Clear(D2D1::ColorF(base, glassMode ? 0.0f : 1.0f));
             format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            const auto now = ui_motion::Clock::now();
+            const float hoveredOpacity = static_cast<float>(hoverIn.value(now));
+            const float fadingOpacity = static_cast<float>(hoverOut.value(now));
             for (size_t i = 0; i < buttons.size(); ++i) {
                 const auto& button = buttons[i];
                 const bool active = button.target && isForeground(button.target);
@@ -998,10 +1096,13 @@ struct Dock::State {
                 auto box = button.box;
                 box.left += 2;
                 box.right -= 2;
-                if (enabled && (active || hovered == static_cast<int>(i) || button.action == Action::Expand ||
-                                button.action == Action::Pin)) {
+                const float hover = hovered == static_cast<int>(i) ? hoveredOpacity :
+                    fadingHover == static_cast<int>(i) ? fadingOpacity : 0.0f;
+                if (enabled && (active || hover > 0 || button.action == Action::Expand || button.action == Action::Pin)) {
                     brush->SetColor(D2D1::ColorF(mixColor(base, accent,
-                        active ? 16 : hovered == static_cast<int>(i) ? 12 : 7)));
+                        active ? 16 : button.action == Action::Expand || button.action == Action::Pin
+                        ? static_cast<unsigned>(std::lround(7 + 5 * hover)) : 12),
+                        active || button.action == Action::Expand || button.action == Action::Pin ? 1.0f : hover));
                     target->FillRoundedRectangle(D2D1::RoundedRect(box, 8, 8), brush.Get());
                 }
                 const float x = (box.left + box.right) / 2;
@@ -1018,7 +1119,7 @@ struct Dock::State {
                         const float top = std::round(y * scale - size / 2);
                         target->DrawBitmap(icon, D2D1::RectF(left / scale, top / scale,
                             (left + size) / scale, (top + size) / scale), 1.0f,
-                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                     } else if (app.store) {
                         storeGlyph(x, y);
                     } else {
@@ -1535,7 +1636,7 @@ struct Dock::State {
                 first = apps.size() - visible + 1;
                 layout();
             }
-            hovered = -1;
+            setHovered(-1);
             InvalidateRect(window, nullptr, FALSE);
             break;
         case Action::App:
@@ -1596,17 +1697,19 @@ struct Dock::State {
                 }
             }
             if (current != hovered) {
-                hovered = current;
-                InvalidateRect(window, nullptr, FALSE);
+                setHovered(current);
             }
-            TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, window, 0};
-            TrackMouseEvent(&tracking);
+            if (!trackingHover) {
+                TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, window, 0};
+                trackingHover = TrackMouseEvent(&tracking) != FALSE;
+            }
             return 0;
         }
         case WM_MOUSELEAVE:
+            trackingHover = false;
             if (!previewWindow) closePreview();
             pressed.reset();
-            hovered = -1;
+            setHovered(-1);
             InvalidateRect(window, nullptr, FALSE);
             return 0;
         case WM_LBUTTONDOWN: {
@@ -1638,6 +1741,12 @@ struct Dock::State {
         case WM_SETTINGCHANGE: queueRefresh(); return 0;
         case WM_TIMECHANGE: updateClock(); return 0;
         case WM_TIMER:
+            if (wp == hoverMotionTimer) {
+                const auto now = ui_motion::Clock::now();
+                if (!hoverIn.active(now) && !hoverOut.active(now)) KillTimer(window, hoverMotionTimer);
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
             if (wp == glass::WindowBackdrop::timer) liveGlass.tick(window);
             if (wp == clockTimer) updateClock();
             if (wp == menuTimer) dismissMenu();
@@ -1697,6 +1806,9 @@ void Dock::setAppearance(const Appearance& appearance) {
         if (modeChanged) {
             state->resetTarget();
             setPerPixelSurface(state->window, appearance.surface == Appearance::Surface::Glass);
+            RECT client{};
+            GetClientRect(state->window, &client);
+            state->shapeWindow(client.right, client.bottom);
             state->liveGlass.sync(state->window, appearance.surface == Appearance::Surface::Glass);
         }
         InvalidateRect(state->window, nullptr, FALSE);

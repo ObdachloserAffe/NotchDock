@@ -7,7 +7,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$source = Join-Path $root 'IslandOverlay-Milestone1/IslandOverlay'
+$source = Join-Path $root 'NotchDock'
 
 function Find-Executable {
     param([string]$Name, [string[]]$Candidates)

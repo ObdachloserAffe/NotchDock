@@ -4,6 +4,11 @@
 #include <array>
 #include <cmath>
 #include <memory>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace glass {
@@ -80,25 +85,108 @@ private:
     }
 
     unsigned blurred(float x, float y) const {
-        const int centerX = std::clamp(static_cast<int>(std::lround(x)), 0, columns - 1);
-        const int centerY = std::clamp(static_cast<int>(std::lround(y)), 0, rows - 1);
+        x = std::clamp(x, 0.0f, static_cast<float>(columns - 1));
+        y = std::clamp(y, 0.0f, static_cast<float>(rows - 1));
+        const int centerX = static_cast<int>(x), centerY = static_cast<int>(y);
+        const unsigned fx = std::lround((x - centerX) * 256);
+        const unsigned fy = std::lround((y - centerY) * 256);
+        const unsigned weightsX[]{256 - fx, 512 - fx, 256 + fx, fx};
+        const unsigned weightsY[]{256 - fy, 512 - fy, 256 + fy, fy};
         std::array<unsigned, 3> colors{};
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                const int col = std::clamp(centerX + dx, 0, columns - 1);
-                const int row = std::clamp(centerY + dy, 0, rows - 1);
+        for (int dy = 0; dy < (fy ? 4 : 3); ++dy) {
+            for (int dx = 0; dx < (fx ? 4 : 3); ++dx) {
+                const int col = std::clamp(centerX + dx - 1, 0, columns - 1);
+                const int row = std::clamp(centerY + dy - 1, 0, rows - 1);
                 const auto pixel = source[static_cast<size_t>(row) * columns + col];
-                const unsigned weight = (2 - std::abs(dx)) * (2 - std::abs(dy));
+                const unsigned weight = weightsX[dx] * weightsY[dy];
                 for (unsigned c = 0; c < 3; ++c) colors[c] += ((pixel >> (c * 8)) & 255) * weight;
             }
         }
-        return 0xFF000000 | ((colors[2] / 16) << 16) | ((colors[1] / 16) << 8) | colors[0] / 16;
+        return 0xFF000000 | ((colors[2] >> 20) << 16) | ((colors[1] >> 20) << 8) | (colors[0] >> 20);
     }
 
     std::unique_ptr<Frame> frame;
     std::vector<unsigned> source;
     RECT bounds{};
     unsigned previousDpi{};
+};
+
+class AsyncBackdrop {
+public:
+    bool update(RECT area, unsigned dpi) {
+        if (!worker.joinable()) {
+            try {
+                worker = std::jthread([this](std::stop_token stop) { run(stop); });
+            } catch (...) { return false; }
+        }
+        std::optional<Sample> completed;
+        {
+            const std::lock_guard lock(mutex);
+            completed = std::exchange(result, std::nullopt);
+            next = Request{area, dpi, epoch};
+        }
+        wake.notify_one();
+        if (!completed || completed->request.dpi != dpi || !EqualRect(&completed->request.area, &area)) return false;
+        current = std::move(*completed);
+        ++revision;
+        return true;
+    }
+
+    bool matches(RECT area) const {
+        return !current.image.empty() && EqualRect(&current.request.area, &area);
+    }
+    const std::vector<unsigned>& image() const { return current.image; }
+    int columns() const { return current.columns; }
+    int rows() const { return current.rows; }
+    uint64_t version() const { return revision; }
+
+    void clear() {
+        const std::lock_guard lock(mutex);
+        ++epoch;
+        next.reset();
+        result.reset();
+        current = {};
+        ++revision;
+    }
+
+private:
+    struct Request { RECT area; unsigned dpi; uint64_t epoch; };
+    struct Sample {
+        Request request{};
+        std::vector<unsigned> image;
+        int columns{}, rows{};
+    };
+
+    void run(std::stop_token stop) {
+        Backdrop working;
+        uint64_t generation{};
+        while (!stop.stop_requested()) {
+            std::unique_lock lock(mutex);
+            if (!wake.wait(lock, stop, [&] { return next.has_value(); })) break;
+            const auto request = *std::exchange(next, std::nullopt);
+            lock.unlock();
+            try {
+                if (request.epoch != generation) {
+                    working.clear();
+                    generation = request.epoch;
+                }
+                if (!working.update(request.area, request.dpi)) continue;
+                Sample sample{request, working.image, working.columns, working.rows};
+                lock.lock();
+                if (request.epoch == epoch) result = std::move(sample);
+            } catch (...) {
+                working.clear();
+            }
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::optional<Request> next;
+    std::optional<Sample> result;
+    Sample current;
+    uint64_t epoch{}, revision{};
+    std::jthread worker;
 };
 
 class WindowBackdrop {
@@ -130,16 +218,18 @@ public:
         return running && GetWindowRect(window, &area) && backdrop.matches(area);
     }
 
+    uint64_t version() const { return backdrop.version(); }
+
     unsigned sample(int x, int y, int width, int height) const {
-        const int sx = std::clamp(static_cast<int>(static_cast<int64_t>(x) * backdrop.columns * 256 / width) - 128,
-            0, (backdrop.columns - 1) * 256);
-        const int sy = std::clamp((y * backdrop.rows * 256 / height) - 128, 0, (backdrop.rows - 1) * 256);
+        const int sx = std::clamp(static_cast<int>((2LL * x + 1) * backdrop.columns() * 128 / width) - 128,
+            0, (backdrop.columns() - 1) * 256);
+        const int sy = std::clamp(static_cast<int>((2LL * y + 1) * backdrop.rows() * 128 / height) - 128, 0, (backdrop.rows() - 1) * 256);
         const int left = sx / 256, top = sy / 256;
-        const int right = std::min(left + 1, backdrop.columns - 1);
-        const int bottom = std::min(top + 1, backdrop.rows - 1);
+        const int right = std::min(left + 1, backdrop.columns() - 1);
+        const int bottom = std::min(top + 1, backdrop.rows() - 1);
         const unsigned fx = sx % 256, fy = sy % 256;
-        const auto* first = backdrop.image.data() + static_cast<size_t>(top) * backdrop.columns;
-        const auto* last = backdrop.image.data() + static_cast<size_t>(bottom) * backdrop.columns;
+        const auto* first = backdrop.image().data() + static_cast<size_t>(top) * backdrop.columns();
+        const auto* last = backdrop.image().data() + static_cast<size_t>(bottom) * backdrop.columns();
         unsigned color = 0xFF000000;
         for (unsigned shift : {0u, 8u, 16u}) {
             const unsigned a = ((first[left] >> shift) & 255) * (256 - fx) + ((first[right] >> shift) & 255) * fx;
@@ -150,7 +240,7 @@ public:
     }
 
 private:
-    Backdrop backdrop;
+    AsyncBackdrop backdrop;
     bool running{};
 };
 }

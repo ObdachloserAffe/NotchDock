@@ -217,6 +217,7 @@ struct Media::State {
             BitmapTransform transform;
             transform.ScaledWidth(result->width);
             transform.ScaledHeight(result->height);
+            transform.InterpolationMode(BitmapInterpolationMode::Fant);
             const auto data = co_await decoder.GetPixelDataAsync(BitmapPixelFormat::Bgra8,
                 BitmapAlphaMode::Premultiplied, transform, ExifOrientationMode::IgnoreExifOrientation,
                 ColorManagementMode::ColorManageToSRgb);

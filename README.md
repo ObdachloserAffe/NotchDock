@@ -28,13 +28,13 @@ Standardmäßig öffnet sich die Notch beim Darüberfahren oder mit **Strg+Alt+N
 Du benötigst Git, CMake ab 3.21, Visual Studio 2022 Build Tools mit **Desktopentwicklung mit C++**, MSVC v143 für x64/x86 und das Windows 11 SDK 10.0.26100 mit C++/WinRT-Headern. Die Befehle laufen in der Developer PowerShell aus der Repository-Wurzel.
 
 ```powershell
-Set-Location './IslandOverlay-Milestone1/IslandOverlay'
+Set-Location './NotchDock'
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 & .\build\Release\NotchDock.exe --no-taskbar
 ```
 
-Für die Ersatz-Taskleiste starte die EXE anschließend ohne `--no-taskbar`. Für Entwicklung, Architektur und Abnahme findest du weitere Details in der [Projektübergabe](AGENTS.md) und im [Testplan](IslandOverlay-Milestone1/IslandOverlay/TESTPLAN.md).
+Für die Ersatz-Taskleiste starte die EXE anschließend ohne `--no-taskbar`. Für Entwicklung, Architektur und Abnahme findest du weitere Details in der [Projektübergabe](AGENTS.md) und im [Testplan](NotchDock/TESTPLAN.md).
 
 ## Setup-EXE bauen und abnehmen
 

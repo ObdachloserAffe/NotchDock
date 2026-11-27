@@ -6,11 +6,11 @@ Stand vom 27. November 2026. Auf einem neuen Rechner genügt als Einstieg die An
 
 NotchDock ist eine native Windows-Desktop-App mit einer interaktiven Notch am oberen Rand und einer optionalen Ersatz-Taskleiste am unteren Rand. Die Notch bündelt Medien, Dateien, Zwischenablage, Widgets, Schnellsteuerung, Launcher und Audio/Kamera. Dazu kommen Desktop-Uhr, lokale Dateiübertragung ans Handy und eine Spielleiste. Die App ist für Windows 10 und 11 gedacht. Der aktuelle Build und die jüngsten Funktionstests liefen unter Windows 11. Die vollständige Abnahme auf beiden Windows-Versionen steht aus.
 
-- Produktname und Release-Datei heißen **NotchDock** und `NotchDock.exe`. Die früheren Namen waren IslandOverlay und Komma. Der CMake-Targetname, einige Win32-Fensterklassen und die Registry-Pfade verwenden aus Kompatibilitätsgründen weiterhin IslandOverlay. Der Windows-Autostart verwendet intern den Wertnamen `Komma`.
-- Git-Wurzel ist der Ordner mit dieser Datei. CMake-Projekt und Quellen liegen in [IslandOverlay-Milestone1/IslandOverlay](IslandOverlay-Milestone1/IslandOverlay). Der Ordnername spiegelt die Herkunft des Projekts wider. Der aktuelle Projektstand umfasst deutlich mehr als Milestone 1.
+- Produktname und Release-Datei heißen **NotchDock** und `NotchDock.exe`. Die früheren Namen waren IslandOverlay und Komma. CMake-Projekt und Target heißen NotchDock. Einige Win32-Fensterklassen, Registry-Pfade und der Ordner für Aufnahmen behalten aus Kompatibilitätsgründen IslandOverlay. Der Windows-Autostart verwendet intern den Wertnamen `Komma`.
+- Git-Wurzel ist der Ordner mit dieser Datei. CMake-Projekt und Quellen liegen in [NotchDock](NotchDock).
 - Den vorhandenen C++20-/Win32-Stack beibehalten. Die App verwendet Direct2D, DirectWrite, WIC, COM/OLE, C++/WinRT und Windows-System-APIs. Es gibt keine externen Bibliotheken zum Installieren.
 - Die passive Notch und Taskleiste arbeiten ohne Aktivierung beim Darüberfahren. Globale Tastenkürzel, Dialoge und gezieltes Aktivieren eines Fensters sind eigene Eingabepfade. Bei Änderungen Fokus, DPI, Monitorwechsel, Timer-Lebensdauer und Ressourcenfreigabe mitprüfen.
-- Für Regressionstests [TESTPLAN.md](IslandOverlay-Milestone1/IslandOverlay/TESTPLAN.md) nutzen. Schwarz ist der Standard, während der Wiedergabe läuft der kompakte Visualizer mit 50 ms und ein belegtes Kürzel verhindert den App-Start nicht. Pro Windows-Sitzung läuft nur eine Instanz. Der Taskleisten-Helfer hält den Instanzschutz bei einem Absturz bis zur Wiederherstellung.
+- Für Regressionstests [TESTPLAN.md](NotchDock/TESTPLAN.md) nutzen. Schwarz ist der Standard, während der Wiedergabe läuft der kompakte Visualizer mit 50 ms und ein belegtes Kürzel verhindert den App-Start nicht. Pro Windows-Sitzung läuft nur eine Instanz. Der Taskleisten-Helfer hält den Instanzschutz bei einem Absturz bis zur Wiederherstellung.
 
 ## Aktueller Funktionsstand
 
@@ -80,13 +80,13 @@ Die Dateien unter `%LOCALAPPDATA%\NotchDock\Diagnostics` enthalten UTC-Zeit, Mod
 Im geklonten Repository ausführen:
 
 ```powershell
-Set-Location './IslandOverlay-Milestone1/IslandOverlay'
+Set-Location './NotchDock'
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 & .\build\Release\NotchDock.exe
 ```
 
-Ein bereits laufendes NotchDock regulär schließen, bevor der gleiche EXE-Pfad neu gebaut wird. Die Ersatz-Taskleiste benötigt unter normalen Bedingungen keinen Administratorstart. Zum separaten Test der Notch die App mit `--no-taskbar` starten. Auf dem bisherigen Rechner liegt die vorhandene Release-Datei aktuell in `build-vs2022-album-backdrop/Release/NotchDock.exe` relativ zum CMake-Projektordner. Ein frischer Clone verwendet den oben gezeigten Ordner `build`.
+Ein bereits laufendes NotchDock regulär schließen, bevor der gleiche EXE-Pfad neu gebaut wird. Die Ersatz-Taskleiste benötigt unter normalen Bedingungen keinen Administratorstart. Zum separaten Test der Notch die App mit `--no-taskbar` starten. Der oben gezeigte Build erzeugt `NotchDock/build/Release/NotchDock.exe` relativ zur Git-Wurzel.
 
 **Nur nutzen:** Die bereitgestellte Setup-EXE pro Benutzer installieren. Das Setup-Paket verwendet einen statisch verlinkten MSVC-Build. Der normale CMake-Entwicklerbuild verwendet weiterhin die dynamische MSVC-Laufzeit. Die Hardware-Abnahme für Windows 10 und 11 steht aus.
 
@@ -123,6 +123,8 @@ git log -1 --oneline
 
 ## Offene Hardware-Abnahme und Fahrplan
 
+Für Messwerte und Testergebnisse die [Hardware-Abnahmevorlage](NotchDock/HARDWARE-ABNAHME.md) verwenden.
+
 | Bereich | Offene Prüfung |
 | --- | --- |
 | Windows 10 und 11 | Sauberer Start und Neustart im Standardkonto, Anmeldung mit Autostart, Taskleisten-Recovery bei Explorer-Neustart und Abmeldung, Wechsel der Monitoranordnung, DPI 100/150/200 %, Energie sparen und Aufwachen. |
@@ -133,7 +135,7 @@ git log -1 --oneline
 | Langzeittest | Working Set, Private Bytes, GDI-Objekte, Handles und Threads bei mehrstündiger Nutzung und wiederholtem Öffnen von Glas, Vorschauen, Kamera, Clipboard und Transfer protokollieren. |
 | Spielleiste | FPS und Sensorwerte in echten Spielen auf unterschiedlichen GPUs abnehmen. CPU-Temperatur und exklusives Vollbild sind offen. |
 
-1. Hardware-Abnahme nachvollziehbar mit OS-Build, Treiber, Display-Skalierung und Messwerten dokumentieren. Für reproduzierbare Durchläufe den [Testplan](IslandOverlay-Milestone1/IslandOverlay/TESTPLAN.md) verwenden.
+1. Hardware-Abnahme nachvollziehbar mit OS-Build, Treiber, Display-Skalierung und Messwerten dokumentieren. Für reproduzierbare Durchläufe den [Testplan](NotchDock/TESTPLAN.md) verwenden.
 2. Automatisierten Release-Build und Regressionstests für Shell-Recovery, Transfer und Worker-Lebensdauer einrichten.
 3. Transportverschlüsselung für den Handy-Transfer und Barrierefreiheit priorisieren. Der aktuelle QR-Transfer ist nur für vertrauenswürdige lokale Netze vorgesehen.
 4. Vor Vertrieb den Installer auf Zielhardware abnehmen sowie Signierung, Veröffentlichung und Support-Ablauf festlegen. Lizenz, Datenschutztexte und Freigabe der externen Dienste klären.
