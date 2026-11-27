@@ -88,7 +88,17 @@ cmake --build build --config Release
 
 Ein bereits laufendes NotchDock regulär schließen, bevor der gleiche EXE-Pfad neu gebaut wird. Die Ersatz-Taskleiste benötigt unter normalen Bedingungen keinen Administratorstart. Zum separaten Test der Notch die App mit `--no-taskbar` starten. Auf dem bisherigen Rechner liegt die vorhandene Release-Datei aktuell in `build-vs2022-album-backdrop/Release/NotchDock.exe` relativ zum CMake-Projektordner. Ein frischer Clone verwendet den oben gezeigten Ordner `build`.
 
-**Nur nutzen:** Die x64-Release-EXE aus dem späteren GitHub-Release in einen festen lokalen Ordner entpacken und starten. Der Build verwendet die dynamische MSVC-Laufzeit. Bei fehlenden Laufzeit-DLLs das Microsoft Visual C++ Redistributable x64 installieren. Die Build Tools werden zum bloßen Starten nicht benötigt.
+**Nur nutzen:** Die bereitgestellte Setup-EXE pro Benutzer installieren. Das Setup-Paket verwendet einen statisch verlinkten MSVC-Build. Der normale CMake-Entwicklerbuild verwendet weiterhin die dynamische MSVC-Laufzeit. Die Hardware-Abnahme für Windows 10 und 11 steht aus.
+
+### Installer bauen und abnehmen
+
+`scripts/build_installer.ps1` aus der Git-Wurzel aufrufen. Der Build braucht Inno Setup 6.3 oder neuer. Mit `-IsccPath` kann ein eigener Compilerpfad, mit `-KeepBuild` ein aufzubewahrendes Staging aktiviert werden. Das Skript konfiguriert einen frischen x64-Release mit `-DNOTCHDOCK_STATIC_RUNTIME=ON`, prüft Architektur und Importe per `dumpbin` und gibt eine Setup-EXE unter `dist\` aus. Der Payload besteht aus `NotchDock.exe`. Der Recovery-Helfer ist ein Startmodus derselben EXE. Versionsquelle ist `src/app.rc`.
+
+`installer/NotchDock.iss` verwendet eine feste App-ID, den Pro-Benutzer-Modus, `{autopf}\NotchDock` und x64-Installationsmodus. Startmenü, Desktop und Autostart sind Aufgaben. Der Autostart verwendet dieselbe HKCU-Run-Identität `Komma` wie die Anwendung. Die Deinstallation entfernt den Eintrag, wenn er auf diese Installation verweist.
+
+Bei Update und Deinstallation sendet Setup `WM_CLOSE` und wartet höchstens 30 Sekunden auf das Verschwinden des Notch-Fensters und den Session-Mutex. Nach regulärem Ende reserviert Setup den Mutex bis zum Abschluss. Falls nötig, versucht Setup erst danach, die Windows-Taskleiste einzublenden. Bei weiter laufenden Prozessen oder fehlender Taskleisten-Wiederherstellung bricht Setup ab. Der Shutdown-Pfad ist beim Ändern von Fensterklasse, Mutex oder Taskleisten-Helfer gemeinsam mit dem Installer zu pflegen.
+
+Offene Abnahme auf frischen Windows-10-/11-x64-Systemen im Standardkonto ohne zusätzliche VC++-Laufzeit durchführen. Installieren, erneut anmelden, über eine laufende ältere Version aktualisieren und bei laufender Ersatz-Taskleiste deinstallieren. Windows N mit und ohne Media Feature Pack sowie die Abbruchfälle prüfen. Signierung, Hash, Lizenz und Veröffentlichung separat nach der [README](README.md) abnehmen.
 
 ## Auf GitHub und dem Hauptrechner weiterarbeiten
 
@@ -103,6 +113,8 @@ git log -1 --oneline
 Öffne den Klon in Codex und lass diese Datei lesen. Baue anschließend zuerst aus einem leeren Build-Verzeichnis. Native Taskleiste, eigene Alt+Tab-Modi und Gerätezugriff auch im Benutzerkonto ohne Administratorrechte prüfen.
 
 ## Bisher verifiziert
+
+- Single-EXE-Setup mit Inno Setup 6.7.3 und statischem x64-Payload unter Windows 11 geprüft. Installation ins separate Testverzeichnis, erneutes Setup bei laufender Ersatz-Taskleiste und Deinstallation bei laufender App waren erfolgreich. Autostart und Rückkehr der Windows-Taskleiste wurden kontrolliert. Die Hardware-Abnahme auf frischen Windows-10-/11-Systemen bleibt offen.
 
 - x64-Release mit MSVC v143 und Windows SDK 10.0.26100 unter Windows 11. Zweitstarts mit und ohne `--no-taskbar` beenden sich. Erzwungenes Ende des Hauptprozesses blendete die native Taskleiste wieder ein. Verspätete Helferbereitschaft ließ native Taskleiste und Arbeitsfläche intakt.
 - Zwei injizierte Renderfehler wurden beim selben Notch-Fenster und laufender Taskleiste überwunden. Die Live-Vorschau lieferte nach einer Größenänderung neue Bilddaten. Die Alt+Tab-Zielprüfung erkannte einen leeren Testdesktop und verwarf ein geschlossenes Fenster.
@@ -124,4 +136,4 @@ git log -1 --oneline
 1. Hardware-Abnahme nachvollziehbar mit OS-Build, Treiber, Display-Skalierung und Messwerten dokumentieren. Für reproduzierbare Durchläufe den [Testplan](IslandOverlay-Milestone1/IslandOverlay/TESTPLAN.md) verwenden.
 2. Automatisierten Release-Build und Regressionstests für Shell-Recovery, Transfer und Worker-Lebensdauer einrichten.
 3. Transportverschlüsselung für den Handy-Transfer und Barrierefreiheit priorisieren. Der aktuelle QR-Transfer ist nur für vertrauenswürdige lokale Netze vorgesehen.
-4. Vor Vertrieb Signierung, Paketierung, Update, Deinstallation und Support-Ablauf festlegen und abnehmen. Lizenz, Datenschutztexte und Freigabe der externen Dienste klären.
+4. Vor Vertrieb den Installer auf Zielhardware abnehmen sowie Signierung, Veröffentlichung und Support-Ablauf festlegen. Lizenz, Datenschutztexte und Freigabe der externen Dienste klären.

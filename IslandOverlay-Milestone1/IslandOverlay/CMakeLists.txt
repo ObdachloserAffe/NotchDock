@@ -14,7 +14,12 @@ target_compile_definitions(IslandOverlay PRIVATE
 target_include_directories(IslandOverlay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(IslandOverlay PRIVATE d2d1 dwrite dwmapi windowscodecs ole32 oleaut32 shell32 user32 gdi32 uuid windowsapp ws2_32 iphlpapi bcrypt dxva2 powrprof wbemuuid winhttp advapi32 mfplat mfreadwrite mfuuid mf)
 
+option(NOTCHDOCK_STATIC_RUNTIME "Link the MSVC runtime into NotchDock" OFF)
+
 if(MSVC)
+    if(NOTCHDOCK_STATIC_RUNTIME)
+        set_property(TARGET IslandOverlay PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
     target_include_directories(IslandOverlay PRIVATE
         "${CMAKE_WINDOWS_KITS_10_DIR}/Include/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/cppwinrt")
     target_link_options(IslandOverlay PRIVATE /MANIFEST:NO)
