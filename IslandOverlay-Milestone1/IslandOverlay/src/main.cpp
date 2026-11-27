@@ -1181,12 +1181,14 @@ private:
             label(olderFiles, L"\u2039", firstFile > 0);
             label(newerFiles, L"\u203A", firstFile + shelfSlots < files.size());
         }
-        if (!files.empty()) {
-            label(sendPhone, L"Ans Handy senden", true, true);
+        label(sendPhone, L"Handy-Transfer", true, true);
+        {
             brush->SetColor(D2D1::ColorF(palette::background));
             target->DrawRoundedRectangle(D2D1::RoundedRect(
                 D2D1::RectF(211, 47, 218, 59), 1.4f, 1.4f), brush.Get(), 1.1f);
             target->DrawLine({213, 56.5f}, {216, 56.5f}, brush.Get(), 1.0f);
+        }
+        if (!files.empty()) {
             brush->SetColor(D2D1::ColorF(palette::secondary));
             const float x = centerX(clearShelf);
             target->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 5, 48, x + 5, 59),
@@ -1232,7 +1234,7 @@ private:
         target->FillRoundedRectangle(panel, brush.Get());
         brush->SetColor(D2D1::ColorF(palette::border));
         target->DrawRoundedRectangle(panel, brush.Get());
-        text(L"Ans Handy senden", artistFormat.Get(), {455, 12, 604, 32}, palette::foreground);
+        text(L"Handy-Transfer", artistFormat.Get(), {455, 12, 604, 32}, palette::foreground);
         label(closePhone, L"\u00D7", true);
         if (share.active()) {
             constexpr float module = 4;
@@ -1726,12 +1728,13 @@ public:
         media.start(window, mediaMessage);
         clipboardListening = AddClipboardFormatListener(window) != FALSE;
         if (clipboardListening) PostMessageW(window, WM_CLIPBOARDUPDATE, 0, 0);
-        if (showDock && !dock.open(instance, window)) {
+        if (showDock && !dock.open(instance, window, media)) {
             report(L"Could not open the optional taskbar", GetLastError(), true);
         }
         dock.setAppearance(settings.appearance());
         syncGlassTimer();
         syncGameStrip();
+        windowSwitcher.configure(appInstance, settings.appearance().switcherStyle);
         syncDesktopClock();
 
         MSG message{};
@@ -2388,11 +2391,12 @@ private:
                 redraw();
                 return true;
             }
-            if (clicked(sendPhone) && !shelf.entries().empty()) {
+            if (clicked(sendPhone)) {
                 phonePanel = true;
                 raiseIsland();
-                if (phoneShare.start(shelf) && !SetTimer(hwnd, phoneShareTimer, phoneShareLifetime, nullptr)) {
+                if (phoneShare.start(shelf, hwnd) && !SetTimer(hwnd, phoneShareTimer, phoneShareLifetime, nullptr)) {
                     phoneShare.stop();
+                    phoneShare.addReceived(shelf);
                 }
                 redraw();
                 return true;
@@ -2543,6 +2547,7 @@ private:
     void endPhoneShare() {
         KillTimer(hwnd, phoneShareTimer);
         phoneShare.stop();
+        phoneShare.addReceived(shelf);
         phonePanel = false;
     }
 
@@ -2874,6 +2879,7 @@ private:
             if (wp == phoneShareTimer) {
                 KillTimer(hwnd, phoneShareTimer);
                 phoneShare.stop();
+                phoneShare.addReceived(shelf);
                 if (fullyOpen() && shelfOpen) redraw();
             }
             if (wp == widgetsTimer && widgetTimerRunning) {
@@ -2917,9 +2923,17 @@ private:
         case appearanceMessage:
             dock.setAppearance(settings.appearance());
             syncGameStrip();
+            windowSwitcher.configure(appInstance, settings.appearance().switcherStyle);
             syncGlassTimer();
             syncDesktopClock();
             redraw();
+            return 0;
+        case PhoneShare::receivedMessage:
+            phoneShare.addReceived(shelf);
+            if (shelfOpen && !shelf.entries().empty()) {
+                firstFile = shelf.entries().size() > shelfSlots ? shelf.entries().size() - shelfSlots : 0;
+                redraw();
+            }
             return 0;
         case WM_CLIPBOARDUPDATE:
             clipboardRetries = 3;
@@ -2968,6 +2982,7 @@ private:
             refreshLayout();
             return 0;
         case WM_DESTROY:
+            windowSwitcher.configure(nullptr, WindowSwitcher::Style::Standard);
             KillTimer(hwnd, gameStripTimer);
             gameStrip.close();
             KillTimer(hwnd, glassTimer);
@@ -3010,6 +3025,7 @@ private:
     Settings settings;
     Dock dock;
     GameStrip gameStrip;
+    WindowSwitcher windowSwitcher;
     Surface desktopSurface;
     HWND desktopClock{};
     bool desktopReady{};
@@ -3086,6 +3102,14 @@ private:
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     if (Dock::runRecovery(commandLine)) return 0;
+    const HANDLE mutex = CreateMutexW(nullptr, FALSE, Dock::instanceMutex);
+    const DWORD mutexError = GetLastError();
+    const std::unique_ptr<void, decltype(&CloseHandle)> instanceGuard(mutex, CloseHandle);
+    if (!mutex) {
+        report(L"Could not secure the NotchDock instance", mutexError, true);
+        return 1;
+    }
+    if (mutexError == ERROR_ALREADY_EXISTS) return 0;
     ComApartment com;
     if (FAILED(com.result)) {
         MessageBoxW(nullptr, L"OLE initialization failed.", L"NotchDock",

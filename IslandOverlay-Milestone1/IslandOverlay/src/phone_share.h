@@ -13,7 +13,9 @@ public:
     static Qr encode(std::string_view url);
     PhoneShare();
     ~PhoneShare();
-    bool start(const FileShelf& shelf);
+    static constexpr UINT receivedMessage = WM_APP + 11;
+    bool start(const FileShelf& shelf, HWND owner);
+    void addReceived(FileShelf& shelf);
     void stop();
     bool active() const { return state != nullptr; }
     const Qr& code() const { return qr; }
@@ -23,6 +25,7 @@ public:
 private:
     struct State;
     std::unique_ptr<State> state;
+    std::vector<std::wstring> received;
     Qr qr{};
     std::wstring failure;
 };

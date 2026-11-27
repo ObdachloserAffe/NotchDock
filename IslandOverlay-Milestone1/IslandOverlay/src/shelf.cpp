@@ -122,20 +122,24 @@ bool FileShelf::add(IDataObject* data) {
         std::wstring path(static_cast<size_t>(length) + 1, L'\0');
         if (DragQueryFileW(drop, index, path.data(), length + 1) != length) continue;
         path.resize(length);
-        const auto nameStart = path.find_last_of(L"\\/") + 1;
-        Entry entry{std::move(path), {}, {}, false};
-        entry.name = entry.path.substr(nameStart);
-        entry.validate();
-        if (!entry.valid) continue;
-        const auto extension = entry.name.rfind(L'.');
-        entry.type = extension != std::wstring::npos && extension > 0 &&
-            extension + 1 < entry.name.size() ? entry.name.substr(extension + 1) : L"Datei";
-        const auto existing = std::ranges::find(files, entry.path, &Entry::path);
-        if (existing == files.end()) files.push_back(std::move(entry));
-        else existing->valid = true;
-        accepted = true;
+        accepted = addPath(std::move(path)) || accepted;
     }
     return accepted;
+}
+
+bool FileShelf::addPath(std::wstring path) {
+    const auto nameStart = path.find_last_of(L"\\/") + 1;
+    Entry entry{std::move(path), {}, {}, false};
+    entry.name = entry.path.substr(nameStart);
+    entry.validate();
+    if (!entry.valid) return false;
+    const auto extension = entry.name.rfind(L'.');
+    entry.type = extension != std::wstring::npos && extension > 0 &&
+        extension + 1 < entry.name.size() ? entry.name.substr(extension + 1) : L"Datei";
+    const auto existing = std::ranges::find(files, entry.path, &Entry::path);
+    if (existing == files.end()) files.push_back(std::move(entry));
+    else existing->valid = true;
+    return true;
 }
 
 void FileShelf::validate() {

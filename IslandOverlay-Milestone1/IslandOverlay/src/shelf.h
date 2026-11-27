@@ -22,6 +22,7 @@ public:
                     std::function<void(bool, bool)> update);
     void disconnect();
     void validate();
+    bool addPath(std::wstring path);
     HRESULT drag(size_t index);
     void remove(size_t index);
     void clear();

@@ -4,13 +4,15 @@
 #include <memory>
 
 struct Appearance;
+class Media;
 
 class Dock {
 public:
     Dock();
     ~Dock();
-    bool open(HINSTANCE instance, HWND owner);
+    bool open(HINSTANCE instance, HWND owner, Media& media);
     void setAppearance(const Appearance& appearance);
+    static constexpr wchar_t instanceMutex[] = L"Local\\NotchDock.Instance";
     static bool runRecovery(const wchar_t* commandLine);
 
 private:

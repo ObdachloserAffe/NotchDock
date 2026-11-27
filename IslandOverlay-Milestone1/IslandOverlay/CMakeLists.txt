@@ -5,6 +5,8 @@ add_executable(IslandOverlay WIN32 src/main.cpp src/media.cpp src/lyrics.cpp src
 target_compile_features(IslandOverlay PRIVATE cxx_std_20)
 set_target_properties(IslandOverlay PROPERTIES OUTPUT_NAME NotchDock)
 target_sources(IslandOverlay PRIVATE src/game_strip.cpp)
+target_sources(IslandOverlay PRIVATE src/window_preview_capture.cpp src/window_switcher.cpp)
+target_link_libraries(IslandOverlay PRIVATE d3d11)
 target_link_libraries(IslandOverlay PRIVATE pdh)
 target_compile_definitions(IslandOverlay PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX

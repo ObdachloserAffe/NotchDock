@@ -34,6 +34,10 @@ constexpr int startupSwitchWidth = 48;
 constexpr int startupSwitchHeight = 24;
 constexpr int maximizeSwitchTop = 130;
 constexpr int gameSwitchTop = 203;
+constexpr int switcherTop = 306;
+constexpr int switcherChoiceWidth = 101;
+constexpr int switcherChoiceStep = 108;
+constexpr PCWSTR switcherLabels[]{L"Standard", L"F\u00e4cher", L"W\u00fcrfel"};
 constexpr wchar_t startupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 // Preserve the existing Windows startup registration identity.
 constexpr wchar_t startupName[] = L"Komma";
@@ -123,6 +127,7 @@ void Settings::load() {
     clockEnabled = readValue(L"DesktopClock", 0, 2) != 0;
     values.maximizeBehindDock = readValue(L"MaximizeBehindDock", 0, 2) != 0;
     values.gameStrip = readValue(L"GameStrip", 0, 2) != 0;
+    values.switcherStyle = static_cast<WindowSwitcher::Style>(readValue(L"WindowSwitcher", 0, ARRAYSIZE(switcherLabels)));
     for (int i = 0; i < 2; ++i) {
         const auto stored = readValue(shortcutsKeys[i], 0, 0x1000000);
         const UINT modifiers = stored >> 16;
@@ -149,6 +154,7 @@ void Settings::save() const {
     put(L"DesktopClock", clockEnabled ? 1 : 0);
     put(L"MaximizeBehindDock", values.maximizeBehindDock ? 1 : 0);
     put(L"GameStrip", values.gameStrip ? 1 : 0);
+    put(L"WindowSwitcher", static_cast<DWORD>(values.switcherStyle));
     for (int i = 0; i < 2; ++i)
         put(shortcutsKeys[i], (shortcuts[i].modifiers << 16) | shortcuts[i].key);
     RegCloseKey(key);
@@ -319,6 +325,17 @@ void Settings::pick(int x, int y) {
             InvalidateRect(window, nullptr, FALSE);
             if (owner) PostMessageW(owner, changed, 0, 0);
         }
+        if (y >= px(switcherTop) && y < px(switcherTop + 26)) {
+            for (int i = 0; i < ARRAYSIZE(switcherLabels); ++i) {
+                const int left = contentLeft + i * switcherChoiceStep;
+                if (x < px(left) || x >= px(left + switcherChoiceWidth)) continue;
+                values.switcherStyle = static_cast<WindowSwitcher::Style>(i);
+                save();
+                InvalidateRect(window, nullptr, FALSE);
+                if (owner) PostMessageW(owner, changed, 0, 0);
+                break;
+            }
+        }
         return;
     }
     for (int row = 0; row < ARRAYSIZE(groups); ++row) {
@@ -466,6 +483,17 @@ void Settings::paint() {
         text(L"Leistungswerte bei randlosem Vollbild oben einblenden.",
              contentLeft, 220, startupSwitchLeft - 12, 240, muted);
         drawSwitch(gameSwitchTop, values.gameStrip);
+        text(L"Alt+Tab-Animation", contentLeft, 252, width - 18, 276, white, true);
+        text(L"Windows-Ansicht oder animierter Fensterwechsel.", contentLeft, 276, width - 18, 299, muted);
+        for (int i = 0; i < ARRAYSIZE(switcherLabels); ++i) {
+            const int left = contentLeft + i * switcherChoiceStep;
+            const int right = left + switcherChoiceWidth;
+            const bool active = static_cast<int>(values.switcherStyle) == i;
+            rounded(left, switcherTop, right, switcherTop + 26, 17,
+                rgb(active ? accent : mixColor(background, accent, 10)));
+            text(switcherLabels[i], left, switcherTop, right, switcherTop + 26,
+                active ? rgb(background) : white, false, true);
+        }
     }
     SelectObject(dc, previousFont);
     if (heading) DeleteObject(heading);

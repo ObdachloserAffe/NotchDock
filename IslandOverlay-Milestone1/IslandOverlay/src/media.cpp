@@ -1,4 +1,5 @@
 #include "media.h"
+#include <winrt/Windows.Foundation.Collections.h>
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Imaging.h>
@@ -225,6 +226,39 @@ struct Media::State {
         } catch (...) { mediaError(); }
     }
 
+    Session matchingPlayback(const std::wstring& appId, const std::wstring& executable) const {
+        if (!manager) return nullptr;
+        const auto filename = executable.substr(executable.find_last_of(L"\\/") + 1);
+        const auto stem = filename.substr(0, filename.find_last_of(L'.'));
+        const auto same = [](const std::wstring& value, PCWSTR source) {
+            return !value.empty() && _wcsicmp(value.c_str(), source) == 0;
+        };
+        Session match{nullptr};
+        bool exactMatch{};
+        bool ambiguous{};
+        for (const auto& candidate : manager.GetSessions()) {
+            const auto source = candidate.SourceAppUserModelId();
+            const bool exact = same(appId, source.c_str());
+            if (!exact && (!same(filename, source.c_str()) && !same(stem, source.c_str()))) continue;
+            if (exactMatch && !exact) continue;
+            if (match && exact == exactMatch) {
+                ambiguous = true;
+                continue;
+            }
+            match = candidate;
+            exactMatch = exact;
+            ambiguous = false;
+        }
+        if (!match || ambiguous) return nullptr;
+        const auto info = match.GetPlaybackInfo();
+        if (!info) return nullptr;
+        const auto controls = info.Controls();
+        if (!controls || !(controls.IsPlayPauseToggleEnabled() ||
+            (info.PlaybackStatus() == Status::Playing ? controls.IsPauseEnabled() : controls.IsPlayEnabled())))
+            return nullptr;
+        return match;
+    }
+
     static fire_and_forget send(Session source, Action action, int64_t target) {
         try {
             co_await resume_background();
@@ -252,6 +286,21 @@ struct Media::State {
 
 Media::Media() : state(std::make_unique<State>()) {}
 Media::~Media() { state->inbox->close(); }
+
+bool Media::canToggleForApp(const std::wstring& appId, const std::wstring& executable) const {
+    try { return static_cast<bool>(state->matchingPlayback(appId, executable)); }
+    catch (...) { mediaError(); return false; }
+}
+
+bool Media::toggleForApp(const std::wstring& appId, const std::wstring& executable) {
+    try {
+        if (const auto target = state->matchingPlayback(appId, executable)) {
+            State::send(target, Action::Toggle, 0);
+            return true;
+        }
+    } catch (...) { mediaError(); }
+    return false;
+}
 
 void Media::stop() { state->inbox->close(); }
 

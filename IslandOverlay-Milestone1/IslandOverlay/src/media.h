@@ -24,6 +24,8 @@ public:
     void receive();
     void setExpanded(bool expanded);
     void command(Action action, double fraction = 0.0);
+    bool canToggleForApp(const std::wstring& appId, const std::wstring& executable) const;
+    bool toggleForApp(const std::wstring& appId, const std::wstring& executable);
     bool enabled(Action action) const;
     std::optional<double> progress() const;
     double durationSeconds() const;

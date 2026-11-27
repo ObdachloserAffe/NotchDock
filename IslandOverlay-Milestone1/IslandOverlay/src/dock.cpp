@@ -7,6 +7,8 @@
 #include "settings.h"
 #include "glass.h"
 #include "glass_backdrop.h"
+#include "media.h"
+#include "window_preview_capture.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -14,6 +16,8 @@
 #include <appmodel.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <propkey.h>
+#include <propsys.h>
 #include <wincodec.h>
 #include <windowsx.h>
 #include <wrl/client.h>
@@ -22,6 +26,7 @@
 #include <array>
 #include <cmath>
 #include <cwchar>
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <string>
@@ -36,13 +41,19 @@ constexpr UINT networkMessage = WM_APP + 2;
 constexpr UINT dismissMenuMessage = WM_APP + 3;
 constexpr UINT_PTR clockTimer = 1;
 constexpr UINT_PTR menuTimer = 2;
+constexpr UINT_PTR previewTimer = 3;
+constexpr UINT_PTR previewLeaveTimer = 4;
+constexpr UINT_PTR previewCaptureTimer = 5;
+constexpr UINT peekPositionFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+constexpr wchar_t previewClass[] = L"NotchDock.DockPreview";
 constexpr float dockHeight = 48;
 constexpr float iconSize = 22;
 constexpr float appWidth = 33;
 constexpr float arrowWidth = 21;
 constexpr float padding = 6;
 constexpr float shoulderWidth = 17;
-constexpr size_t recentLimit = 12;
+constexpr wchar_t pinStorage[] = L"Software\\IslandOverlay\\Taskbar";
+constexpr wchar_t pinValue[] = L"PinnedApps";
 constexpr wchar_t nativeTaskbarClass[] = L"Shell_TrayWnd";
 constexpr wchar_t storeFamily[] = L"Microsoft.WindowsStore_8wekyb3d8bbwe";
 
@@ -145,8 +156,8 @@ bool isForeground(HWND window) {
     return foreground && (foreground == window || GetAncestor(foreground, GA_ROOTOWNER) == window);
 }
 
-void shortcut(WORD key = 0) {
-    INPUT inputs[4]{};
+void shortcut(WORD key = 0, bool withAlt = false) {
+    INPUT inputs[6]{};
     UINT count{};
     const auto add = [&](WORD code, DWORD flags) {
         auto& input = inputs[count++];
@@ -155,13 +166,26 @@ void shortcut(WORD key = 0) {
         input.ki.dwFlags = flags;
     };
     add(VK_LWIN, 0);
+    if (withAlt) add(VK_LMENU, 0);
     if (key) {
         add(key, 0);
         add(key, KEYEVENTF_KEYUP);
     }
+    if (withAlt) add(VK_LMENU, KEYEVENTF_KEYUP);
     add(VK_LWIN, KEYEVENTF_KEYUP);
     if (SendInput(count, inputs, sizeof(INPUT)) != count) {
         OutputDebugStringW(L"IslandOverlay dock: shell shortcut was blocked.\n");
+    }
+}
+
+void toggleCalendar() {
+    using GetVersion = LONG (WINAPI*)(OSVERSIONINFOW*);
+    const auto query = reinterpret_cast<GetVersion>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    OSVERSIONINFOW version{sizeof(version)};
+    if (query && query(&version) == 0 && version.dwBuildNumber >= 22000) {
+        shortcut('N');
+    } else {
+        shortcut('D', true);
     }
 }
 }
@@ -176,7 +200,7 @@ struct Dock::State {
         bool store{};
         bool packaged{};
     };
-    enum class Action { Start, App, Recent, Back, Forward, Expand, Settings, Network, Clock };
+    enum class Action { Start, App, Pin, Back, Forward, Expand, Settings, Network, Clock };
     struct Button {
         D2D1_RECT_F box;
         Action action;
@@ -190,6 +214,28 @@ struct Dock::State {
     HWND contextTarget{};
     DWORD contextProcess{};
     std::wstring contextTitle;
+    App contextApp;
+    bool contextPinned{};
+    int contextHover{};
+    HWND previewTarget{};
+    HWND previewWindow{};
+    HWND peekSource{};
+    HWND peekPreviousWindow{};
+    DWORD peekSourceProcess{};
+    bool peekWasMinimized{};
+    bool peekWasTopmost{};
+    HWND previewPreviousForeground{};
+    HTHUMBNAIL previewThumbnail{};
+    WindowPreviewCapture previewCapture;
+    RECT previewImageBox{};
+    bool previewCaptured{};
+    RECT previewAnchor{};
+    std::wstring previewName;
+    RECT previewLabelBox{};
+    RECT previewPlaybackBox{};
+    std::wstring previewAppId;
+    std::wstring previewExecutable;
+    Media* media{};
     HWND nativeTaskbar{};
     HANDLE restored{};
     static inline State* listening{};
@@ -199,8 +245,8 @@ struct Dock::State {
     Network network{Network::Offline};
     Appearance appearance;
     std::vector<App> apps;
-    std::vector<App> recent;
-    std::vector<size_t> closed;
+    std::vector<App> pinned;
+    std::vector<size_t> hiddenPins;
     std::vector<Button> buttons;
     size_t first{};
     size_t visible{};
@@ -285,16 +331,60 @@ struct Dock::State {
             _wcsicmp(left.launcher.c_str(), right.launcher.c_str()) == 0;
     }
 
-    void remember(const App& app) {
-        if (app.launcher.empty()) return;
-        std::erase_if(recent, [&](const auto& old) { return sameProgram(app, old); });
-        App entry;
-        entry.title = app.title;
-        entry.launcher = app.launcher;
-        entry.store = app.store;
-        entry.packaged = app.packaged;
-        recent.insert(recent.begin(), std::move(entry));
-        if (recent.size() > recentLimit) recent.pop_back();
+    void loadPins() {
+        DWORD bytes{};
+        if (RegGetValueW(HKEY_CURRENT_USER, pinStorage, pinValue, RRF_RT_REG_MULTI_SZ,
+            nullptr, nullptr, &bytes) != ERROR_SUCCESS || bytes < 2 * sizeof(wchar_t)) return;
+        std::vector<wchar_t> raw(bytes / sizeof(wchar_t) + 2);
+        if (RegGetValueW(HKEY_CURRENT_USER, pinStorage, pinValue, RRF_RT_REG_MULTI_SZ,
+            nullptr, raw.data(), &bytes) != ERROR_SUCCESS) return;
+        auto field = raw.data();
+        while (*field) {
+            App entry;
+            const std::wstring_view kind(field);
+            if (kind != L"desktop" && kind != L"package" && kind != L"store") break;
+            field += kind.size() + 1;
+            if (!*field) break;
+            entry.launcher = field;
+            field += entry.launcher.size() + 1;
+            if (!*field) break;
+            entry.title = field;
+            field += entry.title.size() + 1;
+            entry.packaged = kind != L"desktop";
+            entry.store = kind == L"store";
+            if (std::ranges::none_of(pinned, [&](const auto& pin) { return sameProgram(pin, entry); }))
+                pinned.push_back(std::move(entry));
+        }
+    }
+
+    void togglePin(const App& app) {
+        auto next = pinned;
+        if (!std::erase_if(next, [&](const auto& pin) { return sameProgram(pin, app); })) {
+            App pin = app;
+            pin.window = nullptr;
+            next.push_back(std::move(pin));
+        }
+        std::wstring data;
+        const auto append = [&](std::wstring_view value) {
+            data.append(value);
+            data.push_back(L'\0');
+        };
+        for (const auto& pin : next) {
+            append(pin.store ? L"store" : pin.packaged ? L"package" : L"desktop");
+            append(pin.launcher);
+            append(pin.title);
+        }
+        if (data.empty()) data.push_back(L'\0');
+        HKEY key{};
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, pinStorage, 0, nullptr, 0,
+            KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return;
+        const auto result = RegSetValueExW(key, pinValue, 0, REG_MULTI_SZ,
+            reinterpret_cast<const BYTE*>(data.c_str()), static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(key);
+        if (result != ERROR_SUCCESS) return;
+        pinned = std::move(next);
+        layout();
+        InvalidateRect(window, nullptr, FALSE);
     }
 
     void queueRefresh() {
@@ -410,15 +500,15 @@ struct Dock::State {
             resetTarget();
         }
         const int available = MulDiv(screen.right - screen.left, 96, static_cast<int>(dpi));
-        closed.clear();
+        hiddenPins.clear();
         if (expanded) {
-            for (size_t i = 0; i < recent.size(); ++i) {
-                if (std::ranges::none_of(apps, [&](const auto& app) { return sameProgram(app, recent[i]); })) {
-                    closed.push_back(i);
+            for (size_t i = 0; i < pinned.size(); ++i) {
+                if (std::ranges::none_of(apps, [&](const auto& app) { return sameProgram(app, pinned[i]); })) {
+                    hiddenPins.push_back(i);
                 }
             }
         }
-        itemCount = apps.size() + closed.size();
+        itemCount = apps.size() + hiddenPins.size();
         const int fixed = static_cast<int>(32 + 5 + 26 + 8 + 31 + 26 + 63 + 2 * (padding + shoulderWidth));
         const int plainSlots = std::max(1, (available - fixed) / static_cast<int>(appWidth));
         const bool overflow = itemCount > static_cast<size_t>(plainSlots);
@@ -441,8 +531,8 @@ struct Dock::State {
         for (size_t i = first; i < first + visible; ++i) {
             if (i < apps.size()) add(appWidth, Action::App, apps[i].window, i);
             else {
-                const auto index = closed[i - apps.size()];
-                add(appWidth, Action::Recent, nullptr, index, recent[index].launcher);
+                const auto index = hiddenPins[i - apps.size()];
+                add(appWidth, Action::Pin, nullptr, index, pinned[index].launcher);
             }
         }
         if (overflow) add(arrowWidth, Action::Forward);
@@ -457,6 +547,7 @@ struct Dock::State {
         const int top = screen.bottom - height;
         const RECT next{left, top, left + width, top + height};
         if (!EqualRect(&bounds, &next)) {
+            closePreview();
             bounds = next;
             SetWindowPos(window, HWND_TOPMOST, left, top, width, height, SWP_NOACTIVATE);
             shapeWindow(width, height);
@@ -480,12 +571,12 @@ struct Dock::State {
         auto insertHere = apps.begin();
         for (auto& old : previous) {
             if (old.icon) {
-                const auto history = std::ranges::find_if(recent, [&](const auto& item) {
+                const auto pin = std::ranges::find_if(pinned, [&](const auto& item) {
                     return sameProgram(item, old);
                 });
-                if (history != recent.end() && !history->icon) {
-                    history->icon = old.icon;
-                    history->triedIcon = true;
+                if (pin != pinned.end() && !pin->icon) {
+                    pin->icon = old.icon;
+                    pin->triedIcon = true;
                 }
             }
             const auto found = std::ranges::find(insertHere, apps.end(), old.window, &App::window);
@@ -502,7 +593,6 @@ struct Dock::State {
         for (auto it = apps.end(); it != insertHere;) {
             auto& app = *--it;
             resolveLauncher(app);
-            remember(app);
         }
         const HWND foreground = GetForegroundWindow();
         const auto active = std::ranges::find(apps, foreground, &App::window);
@@ -514,6 +604,8 @@ struct Dock::State {
             if (index < first || index >= first + visible) first = index;
         }
         layout();
+        if (previewTarget && std::ranges::none_of(apps, [&](const auto& app) { return app.window == previewTarget; }))
+            closePreview();
         POINT cursor{};
         hovered = GetCursorPos(&cursor) && ScreenToClient(window, &cursor) ? hit(cursor.x, cursor.y) : -1;
         InvalidateRect(window, nullptr, FALSE);
@@ -545,50 +637,63 @@ struct Dock::State {
                 extendedWorkArea.bottom = monitor.rcMonitor.bottom;
         }
         SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
-        const HANDLE event = CreateEventW(&inheritable, TRUE, FALSE, nullptr);
-        if (!event) return false;
-        const HANDLE areaEvent = CreateEventW(&inheritable, TRUE, FALSE, nullptr);
-        if (!areaEvent) {
-            CloseHandle(event);
-            return false;
-        }
-        HANDLE parent{};
+        using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+        Handle event(CreateEventW(&inheritable, TRUE, FALSE, nullptr), CloseHandle);
+        Handle areaEvent(CreateEventW(&inheritable, TRUE, FALSE, nullptr), CloseHandle);
+        Handle ready(CreateEventW(&inheritable, TRUE, FALSE, nullptr), CloseHandle);
+        if (!event || !areaEvent || !ready) return false;
+        HANDLE parentHandle{};
         const HANDLE self = GetCurrentProcess();
-        if (!DuplicateHandle(self, self, self, &parent, SYNCHRONIZE, TRUE, 0)) {
-            CloseHandle(event);
-            CloseHandle(areaEvent);
-            return false;
-        }
+        if (!DuplicateHandle(self, self, self, &parentHandle, SYNCHRONIZE, TRUE, 0)) return false;
+        Handle parent(parentHandle, CloseHandle);
         wchar_t executable[32768]{};
         const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
         std::wstring command = L"\"";
         command += executable;
         command += L"\" --recover-taskbar ";
-        command += std::to_wstring(reinterpret_cast<UINT_PTR>(parent)) + L" ";
-        command += std::to_wstring(reinterpret_cast<UINT_PTR>(event)) + L" ";
+        command += std::to_wstring(reinterpret_cast<UINT_PTR>(parent.get())) + L" ";
+        command += std::to_wstring(reinterpret_cast<UINT_PTR>(event.get())) + L" ";
         command += std::to_wstring(reinterpret_cast<UINT_PTR>(bar));
         for (LONG edge : {originalWorkArea.left, originalWorkArea.top, originalWorkArea.right,
                           originalWorkArea.bottom, extendedWorkArea.bottom}) {
             command += L" " + std::to_wstring(edge);
         }
         command += L" " + std::to_wstring(originalTrayState);
-        command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(areaEvent));
-        STARTUPINFOW startup{sizeof(startup)};
+        command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(areaEvent.get()));
+        command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(ready.get()));
+        if (!length || length >= ARRAYSIZE(executable)) return false;
+
+        SIZE_T attributeBytes{};
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
+        if (!attributeBytes) return false;
+        auto storage = std::make_unique<std::byte[]>(attributeBytes);
+        auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.get());
+        if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attributeBytes)) return false;
+        const std::unique_ptr<_PROC_THREAD_ATTRIBUTE_LIST, decltype(&DeleteProcThreadAttributeList)> attributeGuard(
+            attributes, DeleteProcThreadAttributeList);
+        HANDLE inherited[]{parent.get(), event.get(), areaEvent.get(), ready.get()};
+        if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherited, sizeof(inherited), nullptr, nullptr)) return false;
+
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.lpAttributeList = attributes;
         PROCESS_INFORMATION process{};
-        const bool started = length > 0 && length < ARRAYSIZE(executable) &&
-            CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                           nullptr, nullptr, &startup, &process);
-        CloseHandle(parent);
-        if (!started) {
-            CloseHandle(event);
-            CloseHandle(areaEvent);
+        if (!CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                &startup.StartupInfo, &process)) return false;
+        CloseHandle(process.hThread);
+        const Handle recovery(process.hProcess, CloseHandle);
+        const HANDLE startupSignals[]{recovery.get(), ready.get()};
+        constexpr DWORD readyTimeoutMs = 2000;
+        if (WaitForMultipleObjects(ARRAYSIZE(startupSignals), startupSignals, FALSE, readyTimeoutMs) !=
+                WAIT_OBJECT_0 + 1 || WaitForSingleObject(recovery.get(), 0) != WAIT_TIMEOUT) {
+            SetEvent(event.get());
             return false;
         }
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
         nativeTaskbar = bar;
-        restored = event;
-        workAreaRecovery = areaEvent;
+        restored = event.release();
+        workAreaRecovery = areaEvent.release();
         ShowWindowAsync(bar, SW_HIDE);
         syncWorkArea();
         return true;
@@ -731,7 +836,7 @@ struct Dock::State {
     }
 
     void resetTarget() {
-        for (auto* group : {&apps, &recent}) {
+        for (auto* group : {&apps, &pinned}) {
             for (auto& app : *group) {
                 app.icon.Reset();
                 app.triedIcon = false;
@@ -885,32 +990,32 @@ struct Dock::State {
             for (size_t i = 0; i < buttons.size(); ++i) {
                 const auto& button = buttons[i];
                 const bool active = button.target && isForeground(button.target);
-                const bool enabled = button.action != Action::Clock &&
+                const bool enabled =
                     (button.action != Action::Back || first > 0) &&
                     (button.action != Action::Forward || first + visible < itemCount);
                 auto box = button.box;
                 box.left += 2;
                 box.right -= 2;
                 if (enabled && (active || hovered == static_cast<int>(i) || button.action == Action::Expand ||
-                                button.action == Action::Recent)) {
+                                button.action == Action::Pin)) {
                     brush->SetColor(D2D1::ColorF(mixColor(base, accent,
                         active ? 16 : hovered == static_cast<int>(i) ? 12 : 7)));
                     target->FillRoundedRectangle(D2D1::RoundedRect(box, 8, 8), brush.Get());
                 }
                 const float x = (box.left + box.right) / 2;
                 const float y = dockHeight / 2;
-                brush->SetColor(D2D1::ColorF(enabled || button.action == Action::Clock
+                brush->SetColor(D2D1::ColorF(enabled
                     ? palette::foreground : palette::muted));
-                if (button.action == Action::App || button.action == Action::Recent) {
-                    const bool historical = button.action == Action::Recent;
-                    auto& app = historical ? recent[button.appIndex] : apps[button.appIndex];
+                if (button.action == Action::App || button.action == Action::Pin) {
+                    const bool pinnedShortcut = button.action == Action::Pin;
+                    auto& app = pinnedShortcut ? pinned[button.appIndex] : apps[button.appIndex];
                     if (auto* icon = appIcon(app)) {
                         const float scale = static_cast<float>(dpi) / 96;
                         const float size = static_cast<float>(pixels(iconSize));
                         const float left = std::round(x * scale - size / 2);
                         const float top = std::round(y * scale - size / 2);
                         target->DrawBitmap(icon, D2D1::RectF(left / scale, top / scale,
-                            (left + size) / scale, (top + size) / scale), historical ? 0.68f : 1.0f,
+                            (left + size) / scale, (top + size) / scale), 1.0f,
                             D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
                     } else if (app.store) {
                         storeGlyph(x, y);
@@ -958,21 +1063,29 @@ struct Dock::State {
     }
 
     void appMenu(LPARAM position) {
+        closePreview();
         dismissMenu();
         POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
         const int index = hit(point.x, point.y);
         if (index < 0) return;
         const auto button = buttons[static_cast<size_t>(index)];
-        if (button.action != Action::App || !IsWindow(button.target)) return;
+        if (button.action != Action::App && button.action != Action::Pin) return;
+        if (button.action == Action::App && !IsWindow(button.target)) return;
 
-        GetWindowThreadProcessId(button.target, &contextProcess);
-        if (!contextProcess || !ClientToScreen(window, &point)) return;
+        contextProcess = 0;
+        if (button.target && !GetWindowThreadProcessId(button.target, &contextProcess)) return;
+        if (!ClientToScreen(window, &point)) return;
         contextTarget = button.target;
-        contextTitle = apps[button.appIndex].title;
+        contextApp = button.action == Action::Pin ? pinned[button.appIndex] : apps[button.appIndex];
+        contextApp.icon.Reset();
+        contextApp.triedIcon = false;
+        contextTitle = contextApp.title;
+        contextPinned = std::ranges::any_of(pinned, [&](const auto& pin) { return sameProgram(pin, contextApp); });
         MONITORINFO monitor{sizeof(monitor)};
         if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY), &monitor)) return;
         const int width = pixels(205);
-        const int height = pixels(65);
+        const bool twoActions = contextTarget && !contextApp.launcher.empty();
+        const int height = pixels(twoActions ? 94.0f : 65.0f);
         const int left = std::clamp<int>(point.x - width / 2, monitor.rcMonitor.left,
             std::max<int>(monitor.rcMonitor.left, monitor.rcMonitor.right - width));
         contextWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -987,9 +1100,329 @@ struct Dock::State {
         SetTimer(window, menuTimer, 15000, nullptr);
     }
 
+    static void closeThumbnail(HWND& popup, HTHUMBNAIL& thumbnail) {
+        if (const auto registered = std::exchange(thumbnail, nullptr)) DwmUnregisterThumbnail(registered);
+        if (const auto opened = std::exchange(popup, nullptr)) DestroyWindow(opened);
+    }
+
+    void showPeek() {
+        if (peekSource || !IsWindow(previewTarget)) return;
+        DWORD process{};
+        GetWindowThreadProcessId(previewTarget, &process);
+        if (!process) return;
+        peekSource = previewTarget;
+        peekSourceProcess = process;
+        peekPreviousWindow = GetWindow(peekSource, GW_HWNDPREV);
+        peekWasMinimized = IsIconic(peekSource) != FALSE;
+        peekWasTopmost = (GetWindowLongPtrW(peekSource, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        previewPreviousForeground = GetForegroundWindow();
+        if (peekWasMinimized) ShowWindowAsync(peekSource, SW_SHOWNOACTIVATE);
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, peekPositionFlags);
+        SetWindowPos(previewWindow, HWND_TOPMOST, 0, 0, 0, 0, peekPositionFlags);
+        // Keep the real window above other always-on-top apps, but below the dock and thumbnail.
+        SetWindowPos(peekSource, HWND_TOPMOST, 0, 0, 0, 0, peekPositionFlags | SWP_ASYNCWINDOWPOS);
+        SetWindowPos(peekSource, window, 0, 0, 0, 0, peekPositionFlags | SWP_ASYNCWINDOWPOS);
+    }
+
+    void closePeek(bool keepOpen = false) {
+        if (const auto source = std::exchange(peekSource, nullptr)) {
+            DWORD process{};
+            GetWindowThreadProcessId(source, &process);
+            if (!process || process != peekSourceProcess) return;
+            if (!peekWasTopmost) {
+                SetWindowPos(source, HWND_NOTOPMOST, 0, 0, 0, 0, peekPositionFlags | SWP_ASYNCWINDOWPOS);
+            }
+            if (keepOpen || (isForeground(source) && GetForegroundWindow() != previewPreviousForeground)) return;
+            if (peekWasMinimized) ShowWindowAsync(source, SW_SHOWMINNOACTIVE);
+            HWND insertAfter = peekWasTopmost ? HWND_TOP : HWND_NOTOPMOST;
+            if (IsWindow(peekPreviousWindow) &&
+                ((GetWindowLongPtrW(peekPreviousWindow, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) == peekWasTopmost)
+                insertAfter = peekPreviousWindow;
+            SetWindowPos(source, insertAfter, 0, 0, 0, 0, peekPositionFlags | SWP_ASYNCWINDOWPOS);
+        }
+    }
+
+    void closePreview() {
+        KillTimer(window, previewTimer);
+        KillTimer(window, previewLeaveTimer);
+        KillTimer(window, previewCaptureTimer);
+        previewCapture.stop();
+        previewCaptured = false;
+        closePeek();
+        closeThumbnail(previewWindow, previewThumbnail);
+        previewTarget = nullptr;
+        previewName.clear();
+        previewAppId.clear();
+        previewExecutable.clear();
+        previewPlaybackBox = {};
+    }
+
+    void findPreviewPlayback(const App& app) {
+        if (app.packaged) {
+            previewAppId = app.launcher;
+            return;
+        }
+        previewExecutable = app.launcher;
+        ComPtr<IPropertyStore> store;
+        if (FAILED(SHGetPropertyStoreForWindow(app.window, IID_PPV_ARGS(store.GetAddressOf())))) return;
+        PROPVARIANT id{};
+        if (SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &id)) && id.vt == VT_LPWSTR && id.pwszVal)
+            previewAppId = id.pwszVal;
+        PropVariantClear(&id);
+    }
+
+    static std::wstring previewLabel(const App& app) {
+        if (app.launcher.empty()) return app.title;
+        const auto path = app.packaged ? L"shell:AppsFolder\\" + app.launcher : app.launcher;
+        ComPtr<IShellItem2> item;
+        if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.GetAddressOf()))))
+            return app.title;
+        PWSTR text{};
+        const auto result = app.packaged ? item->GetDisplayName(SIGDN_NORMALDISPLAY, &text) :
+            item->GetString(PKEY_FileDescription, &text);
+        std::wstring label = SUCCEEDED(result) && text && *text ? text : app.title;
+        CoTaskMemFree(text);
+        return label;
+    }
+
+    HFONT previewFont() const {
+        return CreateFontW(-pixels(11), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH, L"Segoe UI");
+    }
+
+    int previewLabelWidth(int limit, bool playback) const {
+        const auto dc = CreateCompatibleDC(nullptr);
+        if (!dc) return std::min(limit, pixels(96));
+        const auto font = previewFont();
+        const auto old = font ? SelectObject(dc, font) : nullptr;
+        SIZE text{};
+        GetTextExtentPoint32W(dc, previewName.c_str(), static_cast<int>(previewName.size()), &text);
+        if (old) SelectObject(dc, old);
+        if (font) DeleteObject(font);
+        DeleteDC(dc);
+        return std::min<int>(limit, text.cx + pixels(playback ? 51.0f : 20.0f));
+    }
+
+    bool showThumbnail(RECT monitor, int center, std::wstring_view title) {
+        auto& popup = previewWindow;
+        auto& thumbnail = previewThumbnail;
+        constexpr DWORD style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+        const std::wstring caption(title);
+        popup = CreateWindowExW(style, previewClass, caption.c_str(), WS_POPUP, 0, 0, 1, 1,
+            window, nullptr, reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(window, GWLP_HINSTANCE)), this);
+        SIZE source{};
+        if (!popup || FAILED(DwmRegisterThumbnail(popup, previewTarget, &thumbnail)) ||
+            FAILED(DwmQueryThumbnailSourceSize(thumbnail, &source)) || source.cx <= 0 || source.cy <= 0) {
+            closeThumbnail(popup, thumbnail);
+            return false;
+        }
+        const int margin = std::max(1, pixels(2));
+        const int cardTop = pixels(25);
+        const int imageTop = cardTop + margin;
+        const int footer = bounds.top - pixels(4);
+        const int maxWidth = std::max(1, std::min<int>(pixels(255), monitor.right - monitor.left - 2 * margin));
+        const int maxHeight = pixels(151);
+        const double scale = std::min(static_cast<double>(maxWidth) / source.cx,
+            static_cast<double>(maxHeight) / source.cy);
+        const int imageWidth = std::max(1, static_cast<int>(source.cx * scale));
+        const int imageHeight = std::max(1, static_cast<int>(source.cy * scale));
+        const int cardWidth = imageWidth + 2 * margin;
+        const bool playback = media && media->canToggleForApp(previewAppId, previewExecutable);
+        const int labelWidth = previewLabelWidth(std::min<int>(pixels(220), monitor.right - monitor.left),
+            playback);
+        const int width = std::max(cardWidth, labelWidth);
+        const int cardLeft = (width - cardWidth) / 2;
+        const int height = imageHeight + imageTop + margin;
+        const int left = std::clamp<int>(center - width / 2, monitor.left, monitor.right - width);
+        const int top = std::max<int>(monitor.top, footer - height);
+        const DWM_THUMBNAIL_PROPERTIES properties{DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE,
+            {cardLeft + margin, imageTop, cardLeft + margin + imageWidth, imageTop + imageHeight}, {}, 255, TRUE, FALSE};
+        previewImageBox = properties.rcDestination;
+        const int corner = pixels(14);
+        if (auto region = CreateRoundRectRgn(cardLeft, cardTop, cardLeft + cardWidth, height, corner, corner)) {
+            const int labelLeft = (width - labelWidth) / 2;
+            const int labelHeight = pixels(19);
+            previewLabelBox = {labelLeft, 0, labelLeft + labelWidth, labelHeight};
+            if (playback) previewPlaybackBox = {previewLabelBox.right - pixels(32), 0,
+                previewLabelBox.right, labelHeight};
+            if (const auto label = CreateRoundRectRgn(labelLeft, 0, labelLeft + labelWidth,
+                labelHeight, labelHeight, labelHeight)) {
+                CombineRgn(region, region, label, RGN_OR);
+                DeleteObject(label);
+            }
+            if (!SetWindowRgn(popup, region, FALSE)) DeleteObject(region);
+        }
+        if (FAILED(DwmUpdateThumbnailProperties(thumbnail, &properties)) ||
+            !SetWindowPos(popup, HWND_TOPMOST, left, top, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+            closeThumbnail(popup, thumbnail);
+            return false;
+        }
+        if (playback && previewCapture.start(previewTarget, {imageWidth, imageHeight})) {
+            if (!SetTimer(window, previewCaptureTimer, 66, nullptr)) previewCapture.stop();
+        }
+        return true;
+    }
+
+    void previewCaptureTick() {
+        if (!previewWindow) return;
+        const bool updated = previewCapture.update();
+        if (!previewCapture.active()) {
+            KillTimer(window, previewCaptureTimer);
+            if (previewCaptured) {
+                DWM_THUMBNAIL_PROPERTIES properties{};
+                properties.dwFlags = DWM_TNP_VISIBLE;
+                properties.fVisible = TRUE;
+                DwmUpdateThumbnailProperties(previewThumbnail, &properties);
+                previewCaptured = false;
+                InvalidateRect(previewWindow, &previewImageBox, FALSE);
+            }
+            return;
+        }
+        if (!updated) return;
+        if (!previewCaptured) {
+            DWM_THUMBNAIL_PROPERTIES properties{};
+            properties.dwFlags = DWM_TNP_VISIBLE;
+            properties.fVisible = FALSE;
+            if (FAILED(DwmUpdateThumbnailProperties(previewThumbnail, &properties))) return;
+            previewCaptured = true;
+        }
+        InvalidateRect(previewWindow, &previewImageBox, FALSE);
+    }
+
+    void previewTick() {
+        KillTimer(window, previewTimer);
+        if (contextWindow || pressed || !IsWindow(previewTarget)) { closePreview(); return; }
+        POINT point{};
+        if (!GetCursorPos(&point) || !ScreenToClient(window, &point)) { closePreview(); return; }
+        const int index = hit(point.x, point.y);
+        if (index < 0 || buttons[static_cast<size_t>(index)].target != previewTarget) {
+            closePreview();
+            return;
+        }
+        const auto& button = buttons[static_cast<size_t>(index)];
+        const auto& app = apps[button.appIndex];
+        previewName = previewLabel(app);
+        findPreviewPlayback(app);
+        previewAnchor = {bounds.left + pixels(button.box.left), bounds.top,
+            bounds.left + pixels(button.box.right), bounds.top + pixels(button.box.bottom)};
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor) ||
+            !showThumbnail(monitor.rcMonitor, bounds.left + pixels((button.box.left + button.box.right) / 2),
+                app.title)) closePreview();
+        else SetTimer(window, previewLeaveTimer, 125, nullptr);
+    }
+
+    void previewLeaveTick() {
+        POINT point{};
+        RECT popup{};
+        if (previewWindow && GetCursorPos(&point) && GetWindowRect(previewWindow, &popup)) {
+            if (PtInRect(&popup, point)) return;
+            closePeek();
+            if (PtInRect(&previewAnchor, point)) return;
+            // Bridge the path between the icon and its preview, even over the dock's top padding.
+            const RECT passage{std::min(previewAnchor.left, popup.left), popup.bottom,
+                std::max(previewAnchor.right, popup.right), previewAnchor.top + pixels(6)};
+            if (PtInRect(&passage, point)) {
+                return;
+            }
+        }
+        closePreview();
+    }
+
+    static LRESULT CALLBACK previewDispatch(HWND popup, UINT message, WPARAM wp, LPARAM lp) {
+        if (message == WM_NCCREATE) {
+            const auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(popup, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        }
+        const auto self = reinterpret_cast<State*>(GetWindowLongPtrW(popup, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(popup, message, wp, lp);
+        switch (message) {
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_MOUSEMOVE: {
+            if (popup != self->previewWindow) break;
+            TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, popup, 0};
+            TrackMouseEvent(&tracking);
+            self->showPeek();
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (popup == self->previewWindow) {
+                self->closePeek();
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (popup == self->previewWindow) {
+                const POINT click{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                if (PtInRect(&self->previewPlaybackBox, click)) {
+                    self->media->toggleForApp(self->previewAppId, self->previewExecutable);
+                    return 0;
+                }
+                const HWND target = self->previewTarget;
+                self->closePeek(true);
+                self->closePreview();
+                if (IsWindow(target)) {
+                    if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
+                    SetForegroundWindow(target);
+                }
+            }
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            const auto dc = BeginPaint(popup, &paint);
+            RECT box{};
+            GetClientRect(popup, &box);
+            const auto color = mixColor(self->appearance.backgroundColor(), self->appearance.accentColor(), 21);
+            const auto edge = CreateSolidBrush(RGB((color >> 16) & 255, (color >> 8) & 255, color & 255));
+            FillRect(dc, &box, edge);
+            DeleteObject(edge);
+            if (popup == self->previewWindow) {
+                if (self->previewCaptured) self->previewCapture.paint(dc, self->previewImageBox);
+                auto heading = self->previewLabelBox;
+                const auto label = CreateSolidBrush(RGB(28, 28, 28));
+                FillRect(dc, &heading, label);
+                DeleteObject(label);
+                InflateRect(&heading, -self->pixels(8), 0);
+                if (!IsRectEmpty(&self->previewPlaybackBox)) heading.right = self->previewPlaybackBox.left;
+                const auto font = self->previewFont();
+                const auto old = font ? SelectObject(dc, font) : nullptr;
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, RGB(245, 245, 245));
+                DrawTextW(dc, self->previewName.c_str(), -1, &heading,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (!IsRectEmpty(&self->previewPlaybackBox)) {
+                    auto playbackBox = self->previewPlaybackBox;
+                    playbackBox.right -= self->pixels(3);
+                    DrawTextW(dc, L"\u25B6\u2161", -1, &playbackBox,
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+                }
+                if (old) SelectObject(dc, old);
+                if (font) DeleteObject(font);
+            }
+            EndPaint(popup, &paint);
+            return 0;
+        }
+        }
+        return DefWindowProcW(popup, message, wp, lp);
+    }
+
     void dismissMenu() {
         KillTimer(window, menuTimer);
         if (const auto menu = std::exchange(contextWindow, nullptr)) DestroyWindow(menu);
+        contextHover = 0;
+    }
+
+    int menuRow(RECT box, POINT point) const {
+        box.left += pixels(6);
+        box.right -= pixels(6);
+        const auto inside = [&](float y) {
+            box.top = pixels(y);
+            box.bottom = pixels(y + 28);
+            return PtInRect(&box, point) != FALSE;
+        };
+        if (contextTarget && inside(30)) return 1;
+        if (!contextApp.launcher.empty() && inside(contextTarget ? 60.0f : 30.0f)) return 2;
+        return 0;
     }
 
     static LRESULT CALLBACK menuDispatch(HWND menu, UINT message, WPARAM wp, LPARAM lp) {
@@ -1001,6 +1434,18 @@ struct Dock::State {
         if (!self) return DefWindowProcW(menu, message, wp, lp);
         switch (message) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_MOUSEMOVE: {
+            RECT box{};
+            GetClientRect(menu, &box);
+            const int row = self->menuRow(box, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            if (std::exchange(self->contextHover, row) != row) InvalidateRect(menu, nullptr, FALSE);
+            TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, menu, 0};
+            TrackMouseEvent(&tracking);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (std::exchange(self->contextHover, 0)) InvalidateRect(menu, nullptr, FALSE);
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(menu, &paint);
@@ -1011,7 +1456,7 @@ struct Dock::State {
             };
             const auto base = self->appearance.backgroundColor();
             const auto accent = self->appearance.accentColor();
-            auto background = CreateSolidBrush(colorRef(mixColor(base, accent, 6)));
+            auto background = CreateSolidBrush(colorRef(mixColor(base, accent, 4)));
             FillRect(dc, &rect, background);
             DeleteObject(background);
             SetBkMode(dc, TRANSPARENT);
@@ -1022,14 +1467,27 @@ struct Dock::State {
             SetTextColor(dc, RGB(172, 172, 172));
             DrawTextW(dc, self->contextTitle.c_str(), -1, &text,
                       DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER | DT_NOPREFIX);
-            RECT action{self->pixels(6), self->pixels(30), rect.right - self->pixels(6),
-                        rect.bottom - self->pixels(6)};
-            auto actionBackground = CreateSolidBrush(colorRef(mixColor(base, accent, 16)));
-            FillRect(dc, &action, actionBackground);
+            const RECT divider{self->pixels(6), self->pixels(28), rect.right - self->pixels(6), self->pixels(29)};
+            const auto dividerBrush = CreateSolidBrush(colorRef(mixColor(base, accent, 31)));
+            FillRect(dc, &divider, dividerBrush);
+            DeleteObject(dividerBrush);
+            auto actionBackground = CreateSolidBrush(colorRef(mixColor(base, accent, 22)));
+            const auto hoverBackground = CreateSolidBrush(colorRef(mixColor(base, accent, 13)));
+            const auto item = [&](int row, float top, PCWSTR label) {
+                RECT action{self->pixels(6), self->pixels(top), rect.right - self->pixels(6),
+                            self->pixels(top + 28)};
+                FillRect(dc, &action, self->contextHover == row ? hoverBackground : actionBackground);
+                action.left += self->pixels(6);
+                SetTextColor(dc, RGB(245, 245, 245));
+                DrawTextW(dc, label, -1, &action, DT_SINGLELINE | DT_VCENTER);
+            };
+            if (self->contextTarget) item(1, 30, L"Fenster schlie\u00DFen");
+            if (!self->contextApp.launcher.empty()) {
+                item(2, self->contextTarget ? 60.0f : 30.0f,
+                    self->contextPinned ? L"Von der Taskleiste l\u00F6sen" : L"An Taskleiste anheften");
+            }
             DeleteObject(actionBackground);
-            action.left += self->pixels(6);
-            SetTextColor(dc, RGB(245, 245, 245));
-            DrawTextW(dc, L"Fenster schlie\u00DFen", -1, &action, DT_SINGLELINE | DT_VCENTER);
+            DeleteObject(hoverBackground);
             if (old) SelectObject(dc, old);
             if (font) DeleteObject(font);
             EndPaint(menu, &paint);
@@ -1039,16 +1497,16 @@ struct Dock::State {
             RECT box{};
             GetClientRect(menu, &box);
             const POINT click{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            box.left += self->pixels(6);
-            box.top = self->pixels(30);
-            box.right -= self->pixels(6);
-            box.bottom -= self->pixels(6);
-            if (PtInRect(&box, click)) {
+            const int row = self->menuRow(box, click);
+            if (row == 1) {
                 const HWND target = self->contextTarget;
                 DWORD process{};
                 GetWindowThreadProcessId(target, &process);
                 self->dismissMenu();
                 if (process && process == self->contextProcess) PostMessageW(target, WM_CLOSE, 0, 0);
+            } else if (row == 2) {
+                self->dismissMenu();
+                self->togglePin(self->contextApp);
             }
             return 0;
         }
@@ -1071,7 +1529,7 @@ struct Dock::State {
         case Action::Expand:
             expanded = !expanded;
             layout();
-            if (expanded && !closed.empty() && first + visible <= apps.size()) {
+            if (expanded && !hiddenPins.empty() && first + visible <= apps.size()) {
                 first = apps.size() - visible + 1;
                 layout();
             }
@@ -1088,16 +1546,16 @@ struct Dock::State {
                 SetForegroundWindow(button.target);
             }
             break;
-        case Action::Recent: {
-            const auto& app = recent[button.appIndex];
+        case Action::Pin: {
+            const auto& app = pinned[button.appIndex];
             const auto path = app.packaged ? L"shell:AppsFolder\\" + app.launcher : app.launcher;
             if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", path.c_str(),
                     nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
-                OutputDebugStringW(L"IslandOverlay dock: recent app could not be opened.\n");
+                OutputDebugStringW(L"IslandOverlay dock: pinned app could not be opened.\n");
             }
             break;
         }
-        case Action::Clock: break;
+        case Action::Clock: toggleCalendar(); break;
         }
     }
 
@@ -1126,6 +1584,15 @@ struct Dock::State {
             return 0;
         case WM_MOUSEMOVE: {
             const int current = hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            const HWND targetWindow = current >= 0 && !contextWindow && !pressed
+                ? buttons[static_cast<size_t>(current)].target : nullptr;
+            if ((targetWindow || !previewWindow) && targetWindow != previewTarget) {
+                closePreview();
+                if (targetWindow) {
+                    previewTarget = targetWindow;
+                    SetTimer(window, previewTimer, 400, nullptr);
+                }
+            }
             if (current != hovered) {
                 hovered = current;
                 InvalidateRect(window, nullptr, FALSE);
@@ -1135,11 +1602,13 @@ struct Dock::State {
             return 0;
         }
         case WM_MOUSELEAVE:
+            if (!previewWindow) closePreview();
             pressed.reset();
             hovered = -1;
             InvalidateRect(window, nullptr, FALSE);
             return 0;
         case WM_LBUTTONDOWN: {
+            closePreview();
             dismissMenu();
             const int current = hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             pressed.reset();
@@ -1158,7 +1627,10 @@ struct Dock::State {
         case WM_RBUTTONUP:
             appMenu(lp);
             return 0;
-        case WM_MOUSEWHEEL: page(GET_WHEEL_DELTA_WPARAM(wp) < 0); return 0;
+        case WM_MOUSEWHEEL:
+            closePreview();
+            page(GET_WHEEL_DELTA_WPARAM(wp) < 0);
+            return 0;
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
         case WM_SETTINGCHANGE: queueRefresh(); return 0;
@@ -1167,9 +1639,15 @@ struct Dock::State {
             if (wp == glass::WindowBackdrop::timer) liveGlass.tick(window);
             if (wp == clockTimer) updateClock();
             if (wp == menuTimer) dismissMenu();
+            if (wp == previewTimer) previewTick();
+            if (wp == previewLeaveTimer) previewLeaveTick();
+            if (wp == previewCaptureTimer) previewCaptureTick();
             return 0;
         case refreshMessage: pending = false; refresh(); return 0;
-        case dismissMenuMessage: dismissMenu(); return 0;
+        case dismissMenuMessage:
+            closePreview();
+            dismissMenu();
+            return 0;
         case networkMessage: {
             const auto updated = networkStatus();
             if (updated != network) {
@@ -1179,6 +1657,7 @@ struct Dock::State {
             return 0;
         }
         case WM_DESTROY:
+            closePreview();
             liveGlass.sync(window, false);
             dismissMenu();
             if (interfaceEvents) CancelMibChangeNotify2(interfaceEvents);
@@ -1222,8 +1701,9 @@ void Dock::setAppearance(const Appearance& appearance) {
     if (state->contextWindow) InvalidateRect(state->contextWindow, nullptr, FALSE);
 }
 
-bool Dock::open(HINSTANCE instance, HWND owner) {
+bool Dock::open(HINSTANCE instance, HWND owner, Media& media) {
     state = std::make_unique<State>();
+    state->media = &media;
     if (!state->initialize()) return false;
     WNDCLASSW definition{};
     definition.lpfnWndProc = State::dispatch;
@@ -1234,12 +1714,16 @@ bool Dock::open(HINSTANCE instance, HWND owner) {
     definition.lpfnWndProc = State::menuDispatch;
     definition.lpszClassName = L"IslandOverlay.DockMenu";
     if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    definition.lpfnWndProc = State::previewDispatch;
+    definition.lpszClassName = previewClass;
+    if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     if (!CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"IslandOverlay.Dock",
         L"NotchDock Taskleiste", WS_POPUP, 0, 0, 1, 1, owner, nullptr, instance, state.get())) return false;
     if (!state->listen()) {
         DestroyWindow(state->window);
         return false;
     }
+    state->loadPins();
     state->refresh();
     state->watchNetwork();
     state->updateClock();
@@ -1258,14 +1742,21 @@ bool Dock::runRecovery(const wchar_t* commandLine) {
     RECT original{};
     LONG extendedBottom{};
     long long stateValue{};
-    unsigned long long areaEventValue{};
-    if (swscanf_s(commandLine + prefix.size(), L"%llu %llu %llu %ld %ld %ld %ld %ld %lld %llu",
+    unsigned long long areaEventValue{}, readyValue{};
+    if (swscanf_s(commandLine + prefix.size(), L"%llu %llu %llu %ld %ld %ld %ld %ld %lld %llu %llu",
                   &parentValue, &eventValue, &barValue, &original.left, &original.top,
-                  &original.right, &original.bottom, &extendedBottom, &stateValue, &areaEventValue) == 10) {
+                  &original.right, &original.bottom, &extendedBottom, &stateValue, &areaEventValue, &readyValue) == 11) {
         const HANDLE parent = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(parentValue));
         const HANDLE event = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(eventValue));
         const HANDLE areaEvent = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(areaEventValue));
+        const HANDLE ready = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(readyValue));
+        const std::unique_ptr<void, decltype(&CloseHandle)> instanceGuard(
+            OpenMutexW(SYNCHRONIZE, FALSE, instanceMutex), CloseHandle);
         const HANDLE handles[]{event, parent};
+        // Keep the instance name alive until crash recovery has finished.
+        if (!instanceGuard || WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, 0) != WAIT_TIMEOUT ||
+            WaitForSingleObject(areaEvent, 0) != WAIT_TIMEOUT || !SetEvent(ready)) return true;
+        CloseHandle(ready);
         if (WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
             RECT extended = original;
             extended.bottom = extendedBottom;

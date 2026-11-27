@@ -1,0 +1,327 @@
+#include "window_switcher.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+constexpr wchar_t windowClass[] = L"NotchDock.WindowSwitcher";
+constexpr UINT stepMessage = WM_APP + 1;
+constexpr UINT finishMessage = WM_APP + 2;
+constexpr UINT_PTR frameTimer = 1;
+constexpr ULONGLONG duration = 175;
+
+bool down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
+
+void fill(HDC dc, RECT rect, COLORREF color) {
+    const auto brush = CreateSolidBrush(color);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+}
+
+WindowSwitcher* WindowSwitcher::current{};
+
+WindowSwitcher::~WindowSwitcher() { configure(nullptr, Style::Standard); }
+
+void WindowSwitcher::configure(HINSTANCE instance, Style next) {
+    if (next == style && (next == Style::Standard || hook)) return;
+    if (next == Style::Standard) {
+        if (hook) UnhookWindowsHookEx(hook);
+        hook = nullptr;
+        if (current == this) current = nullptr;
+        altTab = swallowTabUp = swallowEscapeUp = false;
+        finish(false);
+        if (overlay) DestroyWindow(overlay);
+        overlay = nullptr;
+        style = next;
+        return;
+    }
+    finish(false);
+    style = next;
+    if (hook) return;
+
+    WNDCLASSW definition{};
+    definition.hInstance = instance;
+    definition.lpfnWndProc = dispatch;
+    definition.lpszClassName = windowClass;
+    if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+    overlay = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        windowClass, L"NotchDock Alt+Tab", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, this);
+    if (!overlay) return;
+    current = this;
+    hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard, instance, 0);
+    if (!hook) configure(nullptr, Style::Standard);
+}
+
+LRESULT CALLBACK WindowSwitcher::keyboard(int code, WPARAM message, LPARAM data) {
+    const auto self = current;
+    if (code == HC_ACTION && self) {
+        const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+        const bool released = message == WM_KEYUP || message == WM_SYSKEYUP;
+        if (key.vkCode == VK_TAB && released && self->swallowTabUp) {
+            self->swallowTabUp = false;
+            return 1;
+        }
+        if (key.vkCode == VK_ESCAPE && released && self->swallowEscapeUp) {
+            self->swallowEscapeUp = false;
+            return 1;
+        }
+        if (key.vkCode == VK_TAB && !released && (key.flags & LLKHF_ALTDOWN) &&
+            !down(VK_CONTROL) && !down(VK_LWIN) && !down(VK_RWIN) &&
+            PostMessageW(self->overlay, stepMessage, down(VK_SHIFT), 0)) {
+            self->altTab = self->swallowTabUp = true;
+            return 1;
+        }
+        if (self->altTab && key.vkCode == VK_ESCAPE && !released) {
+            self->altTab = false;
+            self->swallowEscapeUp = true;
+            PostMessageW(self->overlay, finishMessage, FALSE, 0);
+            return 1;
+        }
+        if (self->altTab && released &&
+            (key.vkCode == VK_LMENU || key.vkCode == VK_RMENU || key.vkCode == VK_MENU)) {
+            self->altTab = false;
+            PostMessageW(self->overlay, finishMessage, TRUE, 0);
+        }
+    }
+    return CallNextHookEx(nullptr, code, message, data);
+}
+
+BOOL CALLBACK WindowSwitcher::collect(HWND candidate, LPARAM context) {
+    auto& self = *reinterpret_cast<WindowSwitcher*>(context);
+    if (!IsWindowVisible(candidate) || candidate == self.overlay || candidate == GetShellWindow()) return TRUE;
+    const auto flags = GetWindowLongPtrW(candidate, GWL_EXSTYLE);
+    if ((flags & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) ||
+        (GetWindow(candidate, GW_OWNER) && !(flags & WS_EX_APPWINDOW))) return TRUE;
+    DWORD cloaked{};
+    if (SUCCEEDED(DwmGetWindowAttribute(candidate, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+        return TRUE;
+    wchar_t title[260]{};
+    if (!GetWindowTextW(candidate, title, ARRAYSIZE(title))) return TRUE;
+    self.entries.push_back({candidate, title});
+    return TRUE;
+}
+
+void WindowSwitcher::step(int nextDirection) {
+    if (entries.empty()) {
+        const HWND foreground = GetForegroundWindow();
+        EnumWindows(collect, reinterpret_cast<LPARAM>(this));
+        if (entries.empty()) return;
+        const auto active = std::ranges::find(entries, foreground, &Entry::window);
+        if (active != entries.end()) std::rotate(entries.begin(), active, active + 1);
+        selected = active != entries.end() || nextDirection < 0 ? 0 : entries.size() - 1;
+        const HWND anchor = foreground ? foreground : GetDesktopWindow();
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY), &monitor)) {
+            finish(false);
+            return;
+        }
+        const RECT work = monitor.rcWork;
+        const int dpi = GetDpiForWindow(anchor);
+        const int w = std::min(MulDiv(700, dpi ? dpi : 96, 96), static_cast<int>(work.right - work.left));
+        const int h = std::min(MulDiv(346, dpi ? dpi : 96, 96), static_cast<int>(work.bottom - work.top));
+        SetWindowPos(overlay, HWND_TOPMOST, work.left + (work.right - work.left - w) / 2,
+            work.top + (work.bottom - work.top - h) / 2, w, h, SWP_NOACTIVATE);
+    }
+    clearThumbnail();
+    previous = selected;
+    direction = nextDirection;
+    selected = (selected + (direction > 0 ? 1 : entries.size() - 1)) % entries.size();
+    animationStart = GetTickCount64();
+    if (!SetTimer(overlay, frameTimer, 15, nullptr)) {
+        animationStart = 0;
+        showThumbnail();
+    }
+    updateCards();
+    ShowWindow(overlay, SW_SHOWNOACTIVATE);
+}
+
+void WindowSwitcher::finish(bool select) {
+    const HWND target = select && !entries.empty() ? entries[selected].window : nullptr;
+    clearThumbnail();
+    if (overlay) {
+        KillTimer(overlay, frameTimer);
+        ShowWindow(overlay, SW_HIDE);
+    }
+    entries.clear();
+    cards.clear();
+    animationStart = 0;
+    if (!IsWindow(target)) return;
+    if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
+    if (SetForegroundWindow(target)) return;
+    // Windows may reserve foreground activation for the shell during Alt+Tab.
+    using ShellSwitch = void (WINAPI*)(HWND, BOOL);
+    const auto shellSwitch = reinterpret_cast<ShellSwitch>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SwitchToThisWindow"));
+    if (shellSwitch) shellSwitch(target, TRUE);
+    else {
+        FLASHWINFO flash{sizeof(flash), target, FLASHW_TRAY, 2, 0};
+        FlashWindowEx(&flash);
+    }
+}
+
+void WindowSwitcher::clearThumbnail() {
+    if (thumbnail) DwmUnregisterThumbnail(thumbnail);
+    thumbnail = nullptr;
+}
+
+void WindowSwitcher::showThumbnail() {
+    if (entries.empty() || FAILED(DwmRegisterThumbnail(overlay, entries[selected].window, &thumbnail))) return;
+    SIZE source{};
+    RECT area{};
+    GetClientRect(overlay, &area);
+    if (FAILED(DwmQueryThumbnailSourceSize(thumbnail, &source)) || source.cx <= 0 || source.cy <= 0) {
+        clearThumbnail();
+        return;
+    }
+    const double scale = std::min(0.405 * area.right / source.cx, 0.45 * area.bottom / source.cy);
+    const LONG w = std::lround(source.cx * scale), h = std::lround(source.cy * scale);
+    const LONG x = (area.right - w) / 2, y = std::lround(area.bottom * 0.447) - h / 2;
+    DWM_THUMBNAIL_PROPERTIES properties{};
+    properties.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY;
+    properties.fVisible = TRUE;
+    properties.opacity = 255;
+    properties.rcDestination = {x, y, x + w, y + h};
+    if (FAILED(DwmUpdateThumbnailProperties(thumbnail, &properties))) clearThumbnail();
+}
+
+void WindowSwitcher::updateCards() {
+    cards.clear();
+    if (entries.empty()) return;
+    RECT area{};
+    GetClientRect(overlay, &area);
+    const double width = area.right, height = area.bottom;
+    const double t = animationStart ?
+        std::clamp(static_cast<double>(GetTickCount64() - animationStart) / duration, 0.0, 1.0) : 1.0;
+    const double remaining = (1 - t) * (1 - t) * (1 - t);
+    const auto add = [&](size_t index, double offset, double angle, bool active) {
+        const double center = width * (0.5 + offset);
+        const double halfW = width * (active ? 0.222 : 0.147) * std::cos(angle);
+        const double halfH = height * (active ? 0.30 : 0.215);
+        const double middle = height * (active ? 0.5 : 0.52);
+        const double tilt = std::sin(angle) * halfH * 0.38;
+        const LONG left = std::lround(center - halfW), right = std::lround(center + halfW);
+        const LONG top = std::lround(middle - halfH), bottom = std::lround(middle + halfH);
+        const LONG slant = std::lround(tilt);
+        cards.push_back({index, active, {left, top, right, bottom},
+            {{left, top + slant}, {right, top - slant}, {right, bottom + slant}, {left, bottom - slant}},
+            slant});
+    };
+    if (style == Style::Fan) {
+        for (int side : {-1, 1}) {
+            if (entries.size() <= 1 || (entries.size() == 2 && side < 0)) continue;
+            const size_t index = (selected + (side < 0 ? entries.size() - 1 : 1)) % entries.size();
+            add(index, side * 0.372 + direction * remaining * 0.04, side * 0.53, false);
+        }
+        add(selected, direction * remaining * 0.19, direction * remaining * 0.55, true);
+    } else {
+        if (remaining > 0 && previous != selected)
+            add(previous, -direction * (1 - remaining) * 0.30, -direction * (1 - remaining) * 1.50, false);
+        add(selected, direction * remaining * 0.30, direction * remaining * 1.50, true);
+    }
+    const auto mask = CreateRectRgn(0, 0, 0, 0);
+    if (!mask) return;
+    const int radius = std::max(2L, area.bottom / 19);
+    for (const auto& card : cards) {
+        const auto& box = card.box;
+        const auto shape = card.slant == 0
+            ? CreateRoundRectRgn(box.left, box.top, box.right + 1, box.bottom + 1, radius, radius)
+            : CreatePolygonRgn(card.points, ARRAYSIZE(card.points), WINDING);
+        if (!shape) continue;
+        CombineRgn(mask, mask, shape, RGN_OR);
+        DeleteObject(shape);
+    }
+    if (!SetWindowRgn(overlay, mask, IsWindowVisible(overlay))) DeleteObject(mask);
+    InvalidateRect(overlay, nullptr, FALSE);
+}
+
+void WindowSwitcher::paint() {
+    PAINTSTRUCT paint{};
+    const HDC dc = BeginPaint(overlay, &paint);
+    RECT area{};
+    GetClientRect(overlay, &area);
+    const HDC buffer = CreateCompatibleDC(dc);
+    const HBITMAP bitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
+    if (!buffer || !bitmap) {
+        if (buffer) DeleteDC(buffer);
+        if (bitmap) DeleteObject(bitmap);
+        EndPaint(overlay, &paint);
+        return;
+    }
+    const auto oldBitmap = SelectObject(buffer, bitmap);
+    fill(buffer, area, RGB(16, 19, 26));
+    SetBkMode(buffer, TRANSPARENT);
+    const double height = area.bottom;
+    const auto font = CreateFontW(-std::lround(height * 0.047), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE,
+        FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    const auto oldFont = SelectObject(buffer, font);
+    const auto label = [&](PCWSTR text, RECT box, COLORREF color) {
+        SetTextColor(buffer, color);
+        DrawTextW(buffer, text, -1, &box, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    };
+    for (const auto& card : cards) {
+        const auto& box = card.box;
+        const double center = (box.left + box.right) / 2.0;
+        const double cardWidth = box.right - box.left;
+        const auto brush = CreateSolidBrush(card.active ? RGB(29, 30, 34) : RGB(24, 25, 28));
+        const auto pen = CreatePen(PS_SOLID, 1, card.active ? RGB(158, 162, 172) : RGB(68, 71, 78));
+        const auto oldBrush = SelectObject(buffer, brush);
+        const auto oldPen = SelectObject(buffer, pen);
+        if (card.slant == 0) {
+            const int radius = std::max(2L, area.bottom / 19);
+            RoundRect(buffer, box.left, box.top, box.right + 1, box.bottom + 1, radius, radius);
+        } else {
+            Polygon(buffer, card.points, ARRAYSIZE(card.points));
+        }
+        SelectObject(buffer, oldPen);
+        SelectObject(buffer, oldBrush);
+        DeleteObject(pen);
+        DeleteObject(brush);
+        const auto& entry = entries[card.index];
+        const LONG labelBottom = box.bottom - std::abs(card.slant) - std::lround(height * 0.025);
+        const LONG labelTop = labelBottom - std::lround(height * 0.08);
+        if (!card.active || !thumbnail) {
+            const auto icon = reinterpret_cast<HICON>(GetClassLongPtrW(entry.window, GCLP_HICON));
+            const int iconSize = std::lround(height * 0.12);
+            if (icon && cardWidth > iconSize + 12)
+                DrawIconEx(buffer, std::lround(center - iconSize / 2.0),
+                    (box.top + labelTop - iconSize) / 2, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+        }
+        if (cardWidth > 30) label(entry.title.c_str(),
+            {box.left + 8, labelTop, box.right - 8, labelBottom}, RGB(243, 244, 246));
+    }
+    BitBlt(dc, 0, 0, area.right, area.bottom, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, oldFont);
+    DeleteObject(font);
+    SelectObject(buffer, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(buffer);
+    EndPaint(overlay, &paint);
+}
+
+LRESULT CALLBACK WindowSwitcher::dispatch(HWND window, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_NCCREATE) {
+        const auto data = reinterpret_cast<const CREATESTRUCTW*>(lp)->lpCreateParams;
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(data));
+    }
+    const auto self = reinterpret_cast<WindowSwitcher*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (!self) return DefWindowProcW(window, message, wp, lp);
+    switch (message) {
+    case stepMessage: self->step(wp ? -1 : 1); return 0;
+    case finishMessage: self->finish(wp != 0); return 0;
+    case WM_PAINT: self->paint(); return 0;
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_DISPLAYCHANGE: self->finish(false); return 0;
+    case WM_TIMER:
+        if (wp != frameTimer || !self->animationStart) break;
+        if (GetTickCount64() - self->animationStart >= duration) {
+            KillTimer(window, frameTimer);
+            self->animationStart = 0;
+            self->showThumbnail();
+        }
+        self->updateCards();
+        return 0;
+    }
+    return DefWindowProcW(window, message, wp, lp);
+}

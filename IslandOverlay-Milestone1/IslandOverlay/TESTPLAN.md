@@ -13,7 +13,7 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
   ```
 
 - [ ] Beim Start bleibt das bisherige Fenster aktiv. Die kompakte Graphite-Pille sitzt oben mittig. Kein Taskleisteneintrag.
-- [ ] Zweite Instanz starten. Sie zeigt den Konflikt um Strg+Alt+N mit numerischem Win32-Fehlercode. Die erste Instanz reagiert weiterhin auf den Hotkey.
+- [ ] Zweite Instanz mit und ohne --no-taskbar starten. Sie beendet sich ohne eigenes Fenster. Die erste Instanz reagiert weiterhin auf den Hotkey.
 
 ## Hover und Eingabe
 
@@ -63,12 +63,20 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 - [ ] Eine abgelegte Datei in einen anderen Explorer-Ordner ziehen und eine zweite Datei auf eine Anwendung ziehen, die Dateidrops akzeptiert. Die Zieldatei bzw. das Öffnen in der Anwendung prüfen. Der Quellpfad und der Ablageeintrag bleiben erhalten. Einen Ausgangs-Drag mit Esc abbrechen.
 - [ ] Eine Quelldatei außerhalb der Island verschieben oder löschen. Beim erneuten Öffnen der Ablage erscheint **Fehlt**. Eine fehlende Datei lässt sich nicht herausziehen, aber mit **×** aus der Ablage entfernen. **Leeren** entfernt alle Einträge. In beiden Fällen bleiben die vorhandenen Quelldateien auf dem Datenträger. Nach einem Neustart ist die Ablage leer.
 - [ ] Im aktiven Editor oder Browser per Hover öffnen. Die Tabs wechseln, einen Eintrag entfernen und die Ablage leeren. Danach direkt im ursprünglichen Fenster tippen. Fokus, Hit-Flächen und Drag-and-Drop bei 100 % und 150 % prüfen.
-- [ ] Zwei Testdateien in die Ablage legen und **Ans Handy senden** wählen. Die Ablage bleibt sichtbar, der QR-Code erscheint in der Karte rechts. Den Code bei 100 % und 150 % vom Smartphone im selben lokalen Netz scannen. Die Downloadseite zeigt genau die freigegebenen Dateien. Inhalt und Dateinamen inklusive Unicode nach dem Download prüfen.
+- [ ] Zwei Testdateien in die Ablage legen und **Handy-Transfer** wählen. Die Ablage bleibt sichtbar, der QR-Code erscheint in der Karte rechts. Den Code bei 100 % und 150 % vom Smartphone im selben lokalen Netz scannen. Die Downloadseite zeigt genau die freigegebenen Dateien. Inhalt und Dateinamen inklusive Unicode nach dem Download prüfen.
+- [ ] Handy-Transfer bei leerer Ablage öffnen. Im Handy-Browser über **An PC senden** zwei Dateien auswählen, darunter eine mit Unicode-Dateiname. Inhalt unter **Downloads\NotchDock** vergleichen und beide Einträge in der Ablage prüfen. Dieselbe Datei erneut senden, ursprüngliche Datei bleibt erhalten. Bei abgebrochener Übertragung darf kein Eintrag erscheinen.
 - [ ] **Fertig** oder **×** wählen und die Seite erneut aufrufen. Die Verbindung endet ebenfalls nach fünf Minuten oder beim Beenden von NotchDock. Ohne lesbare Dateien oder lokales IPv4 zeigt die Notch eine Fehlermeldung.
 - [ ] Bei sichtbarer QR-Karte zu Explorer oder ChatGPT wechseln. Die kompakte oder ausgefahrene Notch bleibt vor dem jeweils aktiven Fenster, das weiterhin den Tastaturfokus hat.
 - [ ] Die 60-s-CPU-Aufzeichnung mit gefüllter, aufgeklappter Ablage und nach dem Einklappen wiederholen. Ohne Eingabe oder Drag dürfen keine periodischen Shelf-Timer oder Render-Aufrufe auftreten. Nach einem abgebrochenen Drag prüfen, dass auch der Timer zum Öffnen beim Darüberziehen beendet ist.
 
 ## Taskleiste · Ersatzmodus
+
+- [ ] Kurz über einem laufenden App-Icon bleiben, bis die Fensterminiatur erscheint. Auf die Miniatur wechseln. Das echte Quellfenster wird vorübergehend vor anderen Fenstern eingeblendet und behält seine Größe. Der Tastaturfokus bleibt unverändert. Beim Wegfahren wird die vorherige Fensterreihenfolge wiederhergestellt. Bei Klick auf die Miniatur wird das Quellfenster aktiviert. Ein geschlossenes, angeheftetes Programm hat keine Fenstervorschau.
+- [ ] Ein animiertes Fenster minimieren und über seine Miniatur fahren. Für die große Vorschau wird das Fenster vorübergehend ohne Fokuswechsel wiederhergestellt. Prüfen, dass wechselnde Bilder ankommen und das Fenster beim Wegfahren wieder minimiert ist. Bei Klick auf die Miniatur bleibt das Fenster geöffnet.
+- [ ] Ein Video in einem Browser starten und pausieren, der es bei Windows als Mediensitzung meldet. Die Taskleistenvorschau öffnen und den Wiedergabe-/Pause-Knopf rechts neben dem App-Namen testen. Bei gleichzeitig laufender Musik aus einer anderen App darf deren Wiedergabe unverändert bleiben. Ohne eindeutig zuordenbare Sitzung erscheint kein Medienknopf.
+- [ ] Bei laufendem Video das Browserfenster vollständig verdecken. Auf dem Taskleisten-Icon bleiben und prüfen, ob die kleine Vorschau neue Videobilder zeigt, während der Browser hinten bleibt. Beim Verlassen der Vorschau muss die Fensteraufnahme enden. Den Fall separat mit Firefox prüfen.
+
+- [ ] Auf Uhrzeit oder Datum in der NotchDock-Taskleiste klicken. Der Windows-Kalender öffnet sich. Erneut klicken und prüfen, dass sich die Ansicht schließt.
 
 - [ ] Eine laufende Island vor dem manuellen Test regulär beenden. Die Testversion ohne Parameter starten. Die Graphite-Leiste liegt mittig am unteren Rand des Hauptmonitors und die dortige Windows-Taskleiste wird ausgeblendet. Mit `--no-taskbar` erscheint nur die obere Island.
 
@@ -82,11 +90,13 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 - [ ] Das Symbol neben den Schnelleinstellungen bei LAN, WLAN und ohne physische Verbindung prüfen. Das Symbol muss ohne Neustart wechseln und bleibt auch bei aktivem VPN der physischen Verbindung zugeordnet.
 - [ ] Das Netzwerksymbol anklicken. Die Windows-Liste der verfügbaren WLAN-Netze öffnet sich. Schließen und prüfen, dass die bestehende Verbindung bestehen bleibt.
 - [ ] Das weiße Startsymbol zeigt vier quadratische Felder. Hintergrund, Hover und Aktivmarkierung sind neutral schwarz, grau oder weiß. Microsoft Store öffnen und das Store-Symbol prüfen. Falls das Windows-Symbol nicht zwischengespeichert ist, erscheint eine Einkaufstasche.
-- [ ] Mindestens zehn App-Fenster öffnen. Alle passen nebeneinander, sofern der Bildschirm breit genug ist. Bei Überlauf über die kleinen Seitwärts-Pfeile blättern. Ein Programm schließen und den hervorgehobenen Pfeil anklicken. Das zuletzt geöffnete, inzwischen geschlossene Programm erscheint zusätzlich abgedunkelt und lässt sich erneut starten.
+- [ ] Mindestens zehn App-Fenster öffnen. Bei Überlauf über die kleinen Seitwärts-Pfeile blättern. Ein ungepinntes Programm schließen und die Taskleiste über den Pfeil ausklappen. Das geschlossene Programm bleibt verborgen.
+- [ ] Ein geöffnetes Programm rechts anklicken, **An Taskleiste anheften** wählen und das Fenster schließen. Der Pfeil zeigt die angeheftete App zusätzlich zu den offenen Fenstern. Beim Einklappen verschwindet sie. Ein Klick auf die ausgeklappte Verknüpfung startet die App. Solange sie offen ist, erscheint ihr Fenster ohne zusätzliche Verknüpfung. Nach einem Neustart die Verknüpfung erneut ausklappen und per Rechtsklick lösen.
 - [ ] Das Symbol eines inaktiven Fensters anklicken. Das Fenster kommt nach vorne und die weiße Aktivmarkierung erscheint. Dasselbe Symbol erneut anklicken. Das Fenster wird minimiert und ein weiterer Klick stellt es wieder her. Ein Fenster ohne eigenes Symbol mit dem Anfangsbuchstaben als Ersatz prüfen.
 - [ ] Das Symbol eines offenen Programmfensters rechts anklicken und **Fenster schließen** wählen. Ein zweites Fenster desselben Programms bleibt offen. Bei ungespeicherten Änderungen muss die Anwendung ihren normalen Speicherdialog anzeigen können.
 - [ ] Die Leiste mit der Maus überfahren, während der Editor aktiv ist. Der Fokus bleibt im Editor. Ein Klick auf einen Fenstereintrag wechselt zum ausgewählten Fenster. Obere Island, Medien und Dateiablage erneut prüfen.
 - [ ] Hauptmonitor und Skalierung bei laufender Leiste wechseln. Bei 100 % und 150 % prüfen, dass die Leiste bündig am unteren Bildschirmrand sitzt und die Symbole scharf bleiben. Nach regulärem Beenden erscheint die ursprüngliche Windows-Taskleiste wieder. Den Test mit einem erzwungenen Ende ausschließlich des Hauptprozesses wiederholen und prüfen, dass der Wiederherstellungsprozess die Windows-Taskleiste wieder einblendet.
+- [ ] In einem Testbuild das Bereitschaftssignal im Recovery-Helfer unterdrücken. Native Taskleiste und Arbeitsfläche dürfen auch nach Ablauf der Startfrist nicht verändert sein. Die Notch bleibt nutzbar.
 - [ ] Im Leerlauf die CPU-Aktivität prüfen. Der Uhrentimer darf einmal pro Minute aufwachen. Änderungen der Fensterliste werden durch Windows-Ereignisse ausgelöst.
 ## Zwischenablage
 
@@ -129,3 +139,9 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 - [ ] Unter **Oberfläche** zwischen **Vollfarbe** und **Glas** wechseln. In Glas scheinen Fenster oder Wallpaper durch. Die Ecken außerhalb der Notch sind vollständig transparent, eingeklappt wie ausgeklappt. Tab-Symbole vor dunklem und hellem Hintergrund auf Lesbarkeit prüfen. Albumfarben, Fokusverhalten und Auswahl nach Neustart prüfen.
 - [ ] Ein Fenster mit kontrastreichen Linien hinter **Insel** und **Notch** verschieben. In **Glas** laufen die Linien weichgezeichnet mit und biegen sich am Rand. Cover und Steuerung bleiben scharf. Nach dem Wechsel zu **Vollfarbe** stoppt die Hintergrundaufnahme.
 - [ ] Musik mit einem mehrfarbigen Cover öffnen. In **Albumfarben** sind in beiden Formen horizontale, weichgezeichnete Farbflächen zu sehen. Titel und Steuerung bleiben lesbar. Beim Titelwechsel wechseln die Coverfarben, bei **Schlicht** und ohne Cover erscheint die gewählte Farbfläche.
+
+## Alt+Tab
+
+- [ ] Unter **System > Alt+Tab-Animation** die Modi **Standard**, **Fächer** und **Würfel** wählen. Standard zeigt den Windows-Fensterwechsel. Fächer zeigt überlappende Karten, Würfel kippt die Karten beim Wechsel seitlich. Die Auswahl bleibt nach Neustart erhalten.
+- [ ] In beiden eigenen Modi Alt gedrückt halten und mehrfach Tab drücken. Umschalt+Alt+Tab läuft rückwärts. Esc bricht ab, Alt loslassen aktiviert das gewählte Fenster. Auch ein minimiertes Fenster auswählen und auf Wiederherstellung prüfen.
+- [ ] Die Animation bei mehreren Monitoren und 150 % Skalierung prüfen. Die Vorschau erscheint auf dem Monitor des aktiven Fensters. Nach dem Wechsel auf Standard oder nach Beenden übernimmt Windows wieder Alt+Tab.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "window_switcher.h"
 #include <windows.h>
 #include <string>
 #include <memory>
@@ -19,6 +20,7 @@ struct Appearance {
     Surface surface{Surface::Solid};
     bool maximizeBehindDock{};
     bool gameStrip{};
+    WindowSwitcher::Style switcherStyle{};
     unsigned backgroundColor() const;
     unsigned edgeColor() const;
     unsigned accentColor() const;

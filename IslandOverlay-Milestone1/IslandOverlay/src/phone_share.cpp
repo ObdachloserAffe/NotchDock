@@ -9,6 +9,9 @@
 #include <charconv>
 #include <chrono>
 #include <thread>
+#include <filesystem>
+#include <mutex>
+#include <shlobj.h>
 #include <utility>
 
 namespace {
@@ -93,6 +96,58 @@ std::string encodeFilename(std::string_view name) {
     return encoded;
 }
 
+std::wstring uploadName(std::string_view encoded) {
+    if (encoded.empty() || encoded.size() > 4096) return {};
+    std::string bytes;
+    for (size_t i = 0; i < encoded.size(); ++i) {
+        if (encoded[i] != '%') {
+            bytes += encoded[i];
+            continue;
+        }
+        if (i + 2 >= encoded.size()) return {};
+        unsigned byte{};
+        const auto result = std::from_chars(encoded.data() + i + 1, encoded.data() + i + 3, byte, 16);
+        if (result.ec != std::errc{} || result.ptr != encoded.data() + i + 3) return {};
+        bytes += static_cast<char>(byte);
+        i += 2;
+    }
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+        static_cast<int>(bytes.size()), nullptr, 0);
+    if (size <= 0 || size > 180) return {};
+    std::wstring name(size, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+        static_cast<int>(bytes.size()), name.data(), size);
+    for (auto& ch : name) {
+        if (ch < 32 || std::wstring_view(L"<>:\"/\\|?*").find(ch) != std::wstring_view::npos) ch = L'_';
+    }
+    while (!name.empty() && (name.back() == L'.' || name.back() == L' ')) name.pop_back();
+    auto stem = name.substr(0, name.find(L'.'));
+    for (auto& ch : stem) if (ch >= L'a' && ch <= L'z') ch -= L'a' - L'A';
+    while (!stem.empty() && stem.back() == L' ') stem.pop_back();
+    if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL" ||
+        stem == L"CONIN$" || stem == L"CONOUT$" ||
+        (stem.size() == 4 && (stem.starts_with(L"COM") || stem.starts_with(L"LPT")) &&
+         std::wstring_view(L"0123456789\u00B9\u00B2\u00B3").find(stem.back()) != std::wstring_view::npos)) {
+        name.insert(name.begin(), L'_');
+    }
+    return name;
+}
+
+std::wstring receiveDirectory() {
+    PWSTR downloads{};
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &downloads))) return {};
+    auto folder = std::filesystem::path(downloads) / L"NotchDock";
+    CoTaskMemFree(downloads);
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    if (error || !std::filesystem::is_directory(folder, error)) return {};
+    return folder.native();
+}
+
+constexpr uint64_t uploadLimit = 256ull * 1024 * 1024;
+constexpr uint64_t sessionLimit = 1024ull * 1024 * 1024;
+constexpr size_t sessionFileLimit = 100;
+
 std::string token() {
     std::array<unsigned char, 12> bytes{};
     if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()),
@@ -121,14 +176,24 @@ struct PhoneShare::State {
     Address address;
     std::string path;
     std::vector<File> files;
+    HWND owner{};
+    std::wstring receiveFolder;
+    std::mutex receivedLock;
+    std::vector<std::wstring> received;
+    uint64_t receivedBytes{};
+    size_t receivedFiles{};
     std::jthread worker;
 
-    ~State() {
+    void stopWorker() {
         if (worker.joinable()) {
             worker.request_stop();
             SetEvent(closing);
             worker.join();
         }
+    }
+
+    ~State() {
+        stopWorker();
         if (listener != INVALID_SOCKET) closesocket(listener);
         if (ready) WSACloseEvent(ready);
         if (closing) CloseHandle(closing);
@@ -182,6 +247,97 @@ struct PhoneShare::State {
         }
     }
 
+    void upload(SOCKET socket, std::string_view headersOnly, std::string_view body, std::stop_token stop) {
+        const auto reply = [&](std::string_view status) {
+            sendAll(socket, headers(status, "text/plain", 0) + "\r\n", stop);
+        };
+        uint64_t size{};
+        bool haveSize{};
+        std::wstring name;
+        while (!headersOnly.empty()) {
+            const auto end = headersOnly.find("\r\n");
+            const auto line = headersOnly.substr(0, end);
+            const auto colon = line.find(':');
+            if (colon == std::string_view::npos) return reply("400 Bad Request");
+            std::string field(line.substr(0, colon));
+            for (auto& ch : field) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+            auto value = line.substr(colon + 1);
+            const auto first = value.find_first_not_of(" \t");
+            value.remove_prefix(first == std::string_view::npos ? value.size() : first);
+            if (field == "transfer-encoding") return reply("400 Bad Request");
+            if (field == "content-length") {
+                const auto result = std::from_chars(value.data(), value.data() + value.size(), size);
+                if (haveSize || result.ec != std::errc{} || result.ptr != value.data() + value.size())
+                    return reply("400 Bad Request");
+                haveSize = true;
+            }
+            if (field == "x-notchdock-filename") name = uploadName(value);
+            if (end == std::string_view::npos) break;
+            headersOnly.remove_prefix(end + 2);
+        }
+        if (!haveSize || name.empty() || body.size() > size) return reply("400 Bad Request");
+        if (size > uploadLimit || size > sessionLimit - receivedBytes || receivedFiles >= sessionFileLimit)
+            return reply("413 Content Too Large");
+        if (receiveFolder.empty()) return reply("503 Service Unavailable");
+
+        const auto suffix = token();
+        if (suffix.empty()) return reply("500 Internal Server Error");
+        const std::wstring prefix(suffix.begin(), suffix.end());
+        const auto directory = std::filesystem::path(receiveFolder);
+        const auto temp = directory / (L".notchdock-" + prefix + L".part");
+        auto destination = directory / name;
+        const auto file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return reply("507 Insufficient Storage");
+        std::array<char, 65536> buffer{};
+        uint64_t remaining = size;
+        bool success = true;
+        while (!stop.stop_requested()) {
+            if (!body.empty()) {
+                DWORD written{};
+                const auto length = static_cast<DWORD>(body.size());
+                if (!WriteFile(file, body.data(), length, &written, nullptr) || written != length) {
+                    success = false;
+                    break;
+                }
+                remaining -= written;
+            }
+            if (!remaining) break;
+            const int read = recv(socket, buffer.data(), static_cast<int>(std::min<uint64_t>(remaining, buffer.size())), 0);
+            if (read <= 0) break;
+            body = {buffer.data(), static_cast<size_t>(read)};
+        }
+        CloseHandle(file);
+        if (!success || remaining || stop.stop_requested()) {
+            DeleteFileW(temp.c_str());
+            return reply(success ? "400 Bad Request" : "507 Insufficient Storage");
+        }
+
+        const auto zone = temp.native() + L":Zone.Identifier";
+        const auto marker = CreateFileW(zone.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (marker != INVALID_HANDLE_VALUE) {
+            constexpr char contents[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+            DWORD written{};
+            WriteFile(marker, contents, sizeof(contents) - 1, &written, nullptr);
+            CloseHandle(marker);
+        }
+        if (!MoveFileExW(temp.c_str(), destination.c_str(), 0)) {
+            destination = directory / (prefix + L"-" + name);
+            if (!MoveFileExW(temp.c_str(), destination.c_str(), 0)) {
+                DeleteFileW(temp.c_str());
+                return reply("507 Insufficient Storage");
+            }
+        }
+        {
+            const std::scoped_lock lock(receivedLock);
+            received.push_back(destination.native());
+        }
+        ++receivedFiles;
+        receivedBytes += size;
+        PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+        reply("201 Created");
+    }
+
     void request(SOCKET socket, std::stop_token stop) {
         constexpr DWORD timeout = 1200;
         setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
@@ -197,24 +353,52 @@ struct PhoneShare::State {
             header = {buffer.data(), used};
             if (header.find("\r\n\r\n") != std::string_view::npos) break;
         }
-        if (header.find("\r\n\r\n") == std::string_view::npos || !header.starts_with("GET ")) return;
-        const size_t end = header.find(' ', 4);
-        if (end == std::string_view::npos || end > header.find("\r\n")) return;
-        const auto url = header.substr(4, end - 4);
+        const auto headerEnd = header.find("\r\n\r\n");
+        if (headerEnd == std::string_view::npos) return;
+        const auto lineEnd = header.find("\r\n");
+        const bool post = header.starts_with("POST ");
+        if (!post && !header.starts_with("GET ")) return;
+        const size_t start = post ? 5 : 4;
+        const size_t end = header.find(' ', start);
+        if (end == std::string_view::npos || end > lineEnd) return;
+        const auto url = header.substr(start, end - start);
+        if (post) {
+            if (url == path + "/upload")
+                upload(socket, header.substr(lineEnd + 2, headerEnd - lineEnd),
+                       header.substr(headerEnd + 4), stop);
+            else sendAll(socket, headers("404 Not Found", "text/plain", 0) + "\r\n", stop);
+            return;
+        }
         if (url == path || url == path + "/") {
+            const auto nonce = token();
             std::string body = "<!doctype html><html lang=de><meta charset=utf-8>"
                 "<meta name=viewport content=\"width=device-width, initial-scale=1\">"
                 "<title>NotchDock</title><style>body{background:#111;color:#fff;"
                 "font:16px system-ui;margin:24px}a{display:block;background:#222;color:#fff;"
                 "padding:14px;margin:8px 0;border-radius:10px;overflow-wrap:anywhere}</style>"
-                "<h1>Dateien herunterladen</h1>";
+                "<h1>Handy-Transfer</h1><h2>An PC senden</h2>"
+                "<form><input type=file multiple required> <button>Senden</button></form>"
+                "<p role=status aria-live=polite></p><h2>Vom PC herunterladen</h2>";
+            if (files.empty()) body += "<p>Keine Dateien vom PC freigegeben.</p>";
             for (size_t i = 0; i < files.size(); ++i) {
                 body += "<a download href=\"" + path + "/" + std::to_string(i) + "\">" +
                     escapeHtml(files[i].name) + "</a>";
             }
+            body += "<script nonce=\"" + nonce + "\">"
+                "const form=document.querySelector('form'),input=form.querySelector('input'),"
+                "button=form.querySelector('button'),status=document.querySelector('[role=status]');"
+                "form.onsubmit=async e=>{e.preventDefault();button.disabled=input.disabled=true;"
+                "let ok=0,failed=0;for(const file of input.files){try{"
+                "status.textContent='Sende '+file.name+' …';"
+                "const res=await fetch('" + path + "/upload',{method:'POST',body:file,"
+                "headers:{'X-NotchDock-Filename':encodeURIComponent(file.name)}});"
+                "if(res.ok)ok++;else failed++;}catch{failed++;}}"
+                "status.textContent=ok+' gesendet, '+failed+' fehlgeschlagen. Max. 256 MB pro Datei.';"
+                "input.value='';button.disabled=input.disabled=false;};</script>";
             sendAll(socket, headers("200 OK", "text/html; charset=utf-8", body.size()) +
-                "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
-                "\r\n\r\n" + body, stop);
+                "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
+                "frame-ancestors 'none'; form-action 'none'; connect-src 'self'; script-src 'nonce-" + nonce +
+                "'\r\n\r\n" + body, stop);
             return;
         }
         if (url.starts_with(path) && url.size() > path.size() && url[path.size()] == '/') {
@@ -253,18 +437,31 @@ struct PhoneShare::State {
 
 PhoneShare::PhoneShare() = default;
 PhoneShare::~PhoneShare() = default;
-void PhoneShare::stop() { state.reset(); }
+void PhoneShare::stop() {
+    if (!state) return;
+    state->stopWorker();
+    received.swap(state->received);
+    state.reset();
+}
+
+void PhoneShare::addReceived(FileShelf& shelf) {
+    std::vector<std::wstring> paths;
+    paths.swap(received);
+    if (state) {
+        const std::scoped_lock lock(state->receivedLock);
+        paths.swap(state->received);
+    }
+    for (auto& path : paths) shelf.addPath(std::move(path));
+}
 size_t PhoneShare::count() const { return state ? state->files.size() : 0; }
 
-bool PhoneShare::start(const FileShelf& shelf) {
+bool PhoneShare::start(const FileShelf& shelf, HWND owner) {
     stop();
     failure.clear();
     auto pending = std::make_unique<State>();
     pending->addFiles(shelf);
-    if (pending->files.empty()) {
-        failure = L"Keine lesbaren Dateien in der Ablage.";
-        return false;
-    }
+    pending->owner = owner;
+    pending->receiveFolder = receiveDirectory();
     WSADATA winsock{};
     pending->winsock = WSAStartup(MAKEWORD(2, 2), &winsock) == 0;
     pending->address = localAddress();
