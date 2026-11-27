@@ -87,7 +87,7 @@ try {
     if (!(Test-Path -LiteralPath $setup -PathType Leaf)) { throw "Setup-Datei fehlt ($setup)." }
     Write-Host "Setup: $setup"
     Write-Host "SHA-256: $((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash)"
-    Write-Host 'Optionale Authenticode-Signierung mit signtool ist in README.md beschrieben.'
+    Write-Host 'Optionale Authenticode-Signierung mit signtool ist in AGENTS.md beschrieben.'
 } finally {
     if (!$KeepBuild) {
         $resolved = (Resolve-Path -LiteralPath $work).Path

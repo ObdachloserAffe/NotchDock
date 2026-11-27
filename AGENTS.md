@@ -98,7 +98,19 @@ Ein bereits laufendes NotchDock regulär schließen, bevor der gleiche EXE-Pfad 
 
 Bei Update und Deinstallation sendet Setup `WM_CLOSE` und wartet höchstens 30 Sekunden auf das Verschwinden des Notch-Fensters und den Session-Mutex. Nach regulärem Ende reserviert Setup den Mutex bis zum Abschluss. Falls nötig, versucht Setup erst danach, die Windows-Taskleiste einzublenden. Bei weiter laufenden Prozessen oder fehlender Taskleisten-Wiederherstellung bricht Setup ab. Der Shutdown-Pfad ist beim Ändern von Fensterklasse, Mutex oder Taskleisten-Helfer gemeinsam mit dem Installer zu pflegen.
 
-Offene Abnahme auf frischen Windows-10-/11-x64-Systemen im Standardkonto ohne zusätzliche VC++-Laufzeit durchführen. Installieren, erneut anmelden, über eine laufende ältere Version aktualisieren und bei laufender Ersatz-Taskleiste deinstallieren. Windows N mit und ohne Media Feature Pack sowie die Abbruchfälle prüfen. Signierung, Hash, Lizenz und Veröffentlichung separat nach der [README](README.md) abnehmen.
+Offene Abnahme auf frischen Windows-10-/11-x64-Systemen im Standardkonto ohne zusätzliche VC++-Laufzeit durchführen. Installieren, erneut anmelden, über eine laufende ältere Version aktualisieren und bei laufender Ersatz-Taskleiste deinstallieren. Windows N mit und ohne Media Feature Pack sowie die Abbruchfälle prüfen.
+
+Für wiederholbare Pakete dieselben Versionen von MSVC, SDK, CMake und Inno Setup verwenden. Vor kommerzieller Veröffentlichung die [Inno-Setup-Lizenz](https://jrsoftware.org/inno-setup/purchase) prüfen.
+
+Optional lässt sich das Setup mit einem Authenticode-Zertifikat und RFC-3161-Zeitstempel signieren. `<Setup-EXE>` und `<RFC3161-URL>` durch den Dateipfad und die Zeitstempel-URL des Zertifikatsanbieters ersetzen.
+
+```powershell
+signtool sign /a /fd SHA256 /tr "<RFC3161-URL>" /td SHA256 "<Setup-EXE>"
+signtool verify /pa /v "<Setup-EXE>"
+Get-FileHash -Algorithm SHA256 -LiteralPath "<Setup-EXE>"
+```
+
+Für einen signierten Payload die App-EXE vor dem Inno-Setup-Lauf signieren. Den veröffentlichten SHA-256-Hash nach der Signatur neu ermitteln.
 
 ## Auf GitHub und dem Hauptrechner weiterarbeiten
 
