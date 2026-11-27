@@ -7,7 +7,7 @@
 
 class WindowSwitcher {
 public:
-    enum class Style { Standard, Fan, Cube };
+    enum class Style { Standard, Coverflow, SnapZoom, GlideTrack, Spring, FadeScale, Fan, Cube };
 
     ~WindowSwitcher();
     void configure(HINSTANCE instance, Style style);
@@ -18,8 +18,8 @@ private:
         size_t index;
         bool active;
         RECT box;
-        POINT points[4];
-        LONG slant;
+        POINT face[4]{};
+        bool projected{};
     };
     static WindowSwitcher* current;
     static LRESULT CALLBACK keyboard(int code, WPARAM message, LPARAM data);
@@ -29,20 +29,29 @@ private:
     static bool eligible(HWND candidate);
     static bool stillAvailable(const Entry& entry);
     void step(int direction);
-    void finish(bool select);
+    void finish(bool select, bool animate = false);
+    void hide();
     void updateCards();
     void paint();
-    void showThumbnail();
+    void releasePaintBuffer();
+    void updateThumbnail();
     void clearThumbnail();
 
     Style style{Style::Standard};
     HHOOK hook{};
     HWND overlay{}, initialForeground{};
     HTHUMBNAIL thumbnail{};
+    HDC paintBuffer{};
+    HBITMAP paintBitmap{};
+    SIZE paintSize{};
     std::vector<Entry> entries;
     std::vector<Card> cards;
     size_t selected{}, previous{};
+    SIZE thumbnailSize{};
     ULONGLONG animationStart{};
+    bool closing{};
+    double closeFrom{1.0};
+    double trackShift{}, travel{};
     int direction{1};
     bool altTab{}, swallowTabUp{}, swallowEscapeUp{};
 };

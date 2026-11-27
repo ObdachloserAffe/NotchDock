@@ -9,7 +9,7 @@ NotchDock bringt Medien, Dateien und Schnellzugriffe in eine interaktive Notch a
 - **Zwischenablage-Verlauf** für Text, Links, Bilder und Dateien, mit Bildvorschau und Wiederherstellen.
 - **Desktop-Werkzeuge** mit Widgets, Fokus-Timer, Desktop-Uhr, Schnellsteuerung, Mikrofon-Stummschaltung und Kameravorschau.
 - **Launcher und Aufnahme** mit eigenen App-Verknüpfungen, Screenshot, Snip und MP4-Bildschirmaufnahme mit Mauszeiger. Die Aufnahme hat eine Zielrate von 60 FPS.
-- **Darstellung und Fensterwechsel** mit Vollfarbe oder Live-Glas, optionaler Ersatz-Taskleiste, Alt+Tab in den Modi Standard, Fächer und Würfel sowie einer Spielleiste für randlose Vollbildfenster.
+- **Darstellung und Fensterwechsel** mit Vollfarbe oder Live-Glas, optionaler Ersatz-Taskleiste, Standard-Alt+Tab oder sieben wählbaren Animationen sowie einer Spielleiste für randlose Vollbildfenster.
 
 ## Installation und Start
 
@@ -72,7 +72,7 @@ Der Workflow **Publish NotchDock installer** baut den getaggten Stand und hängt
 
 ## Netzwerk, Daten und Geräte
 
-- **Handy-Transfer.** Öffne **Ablage → Handy-Transfer**, scanne den QR-Code und gib am Handy den sechsstelligen Code von der Notch ein. Ein gekoppelter Browser kann fünf Minuten lang Dateien senden und empfangen. Die Verbindung verwendet unverschlüsseltes HTTP im lokalen Netz. Nutze dafür ein vertrauenswürdiges Netz. Empfangene Dateien landen in `NotchDock` unter dem in Windows konfigurierten Download-Ordner. Der Ordner kann synchronisiert sein. Kann Windows die Herkunftsmarkierung nicht speichern, wird der Upload verworfen.
+- **Handy-Transfer.** Öffne **Ablage → Handy-Transfer**, scanne den QR-Code und gib am Handy den sechsstelligen Code von der Notch ein. Ein gekoppelter Browser kann fünf Minuten lang Dateien senden und empfangen. Die Verbindung verwendet unverschlüsseltes HTTP im lokalen Netz. Nutze dafür ein vertrauenswürdiges Netz. Unter **Einstellungen → System → Empfangsordner für Handy-Dateien** kannst du das Ziel für die nächste Freigabe wählen. Standardmäßig ist es `NotchDock` im Windows-Download-Ordner. Der Zielordner kann synchronisiert sein. Kann Windows die Herkunftsmarkierung nicht speichern, wird der Upload verworfen.
 - **Songtexte.** Der geöffnete Songtextbereich fragt bei LRCLIB über HTTPS nach Titel und Interpret. Songtexte hängen von einem passenden Treffer ab.
 - **Lokale Daten.** Dateiablage und Zwischenablage-Verlauf sind sitzungsgebunden. Aufnahmen liegen im Windows-Ordner **Videos** unter `IslandOverlay`. Fehlerprotokolle liegen unter `%LOCALAPPDATA%\NotchDock\Diagnostics`. Sie erfassen feste Ereignisnamen und Fehlercodes ohne Clipboard-Daten, URLs oder Sitzungstokens.
 - **Hardware.** Helligkeitssteuerung benötigt Unterstützung durch Display und Treiber. Kamera und Mikrofon hängen von den Windows-Berechtigungen ab. Live-Glas, Vorschauen, Aufnahmerate und Spielmesswerte hängen vom System ab.

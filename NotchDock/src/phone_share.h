@@ -14,7 +14,7 @@ public:
     PhoneShare();
     ~PhoneShare();
     static constexpr UINT receivedMessage = WM_APP + 11;
-    bool start(const FileShelf& shelf, HWND owner);
+    bool start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder);
     void addReceived(FileShelf& shelf);
     void stop();
     bool active() const { return state != nullptr; }

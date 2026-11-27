@@ -135,13 +135,18 @@ std::wstring uploadName(std::string_view encoded) {
     return name;
 }
 
-std::wstring receiveDirectory() {
+std::wstring receiveDirectory(const std::wstring& custom) {
+    std::error_code error;
+    if (!custom.empty()) {
+        const std::filesystem::path folder(custom);
+        return folder.is_absolute() && std::filesystem::is_directory(folder, error)
+            ? custom : std::wstring{};
+    }
     // Honor Windows' configured Downloads folder, including redirected or synced locations.
     PWSTR downloads{};
     if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &downloads))) return {};
     auto folder = std::filesystem::path(downloads) / L"NotchDock";
     CoTaskMemFree(downloads);
-    std::error_code error;
     std::filesystem::create_directories(folder, error);
     if (error || !std::filesystem::is_directory(folder, error)) return {};
     return folder.native();
@@ -629,7 +634,7 @@ std::wstring PhoneShare::status() const {
     return L"Kopplungscode " + state->shownPin;
 }
 
-bool PhoneShare::start(const FileShelf& shelf, HWND owner) {
+bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder) {
     stop();
     failure.clear();
     if (stopping.size() >= 2) {
@@ -672,10 +677,10 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner) {
     pending->path = "/" + secret;
     qr = encode("http://" + pending->authority + pending->path);
     try {
-        pending->worker = std::jthread([server = pending.get(), snapshot = shelf.entries()](std::stop_token stop) {
+        pending->worker = std::jthread([server = pending.get(), snapshot = shelf.entries(), receiveFolder](std::stop_token stop) {
             try {
                 if (!stop.stop_requested()) {
-                    server->receiveFolder = receiveDirectory();
+                    server->receiveFolder = receiveDirectory(receiveFolder);
                     server->addFiles(snapshot, stop);
                     server->serve(stop);
                 }

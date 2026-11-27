@@ -42,6 +42,7 @@ public:
         return editing < 0 && shortcuts[action].registered && shortcuts[action].id == id;
     }
     bool showClock() const { return clockEnabled; }
+    const std::wstring& receiveFolder() const { return uploadFolder; }
     const Appearance& appearance() const { return values; }
 
 private:
@@ -49,6 +50,7 @@ private:
     LRESULT handle(UINT message, WPARAM wp, LPARAM lp);
     void paint();
     void pick(int x, int y);
+    void changeReceiveFolder(bool reset);
     void shapeWindow();
     void save() const;
     int selected(int row) const;
@@ -62,6 +64,7 @@ private:
     int editing{-1};
     bool clockEnabled{};
     std::wstring feedback;
+    std::wstring uploadFolder;
     HWND window{};
     HWND owner{};
     UINT changed{};

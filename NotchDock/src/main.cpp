@@ -1281,7 +1281,7 @@ private:
             text(share.status(), detailFormat.Get(), {454, 190, 630, 221}, palette::foreground);
             text(L"Lokales Netz \u00B7 HTTP ohne Verschl\u00FCsselung", detailFormat.Get(),
                  {454, 222, 630, 250}, palette::secondary);
-            text(L"Downloads\\NotchDock\nOrdner ggf. synchronisiert", detailFormat.Get(),
+            text(L"Zielordner siehe System\nOrdner ggf. synchronisiert", detailFormat.Get(),
                  {454, 251, 630, 282}, palette::secondary);
         } else {
             text(share.error().empty() ? L"Die Freigabe ist beendet." : std::wstring_view(share.error()),
@@ -2503,7 +2503,8 @@ private:
             if (clicked(sendPhone)) {
                 phonePanel = true;
                 raiseIsland();
-                if (phoneShare.start(shelf, hwnd) && !SetTimer(hwnd, phoneShareTimer, phoneShareLifetime, nullptr)) {
+                if (phoneShare.start(shelf, hwnd, settings.receiveFolder()) &&
+                    !SetTimer(hwnd, phoneShareTimer, phoneShareLifetime, nullptr)) {
                     phoneShare.stop();
                     phoneShare.addReceived(shelf);
                 }

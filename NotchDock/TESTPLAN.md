@@ -144,7 +144,7 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 
 ## Alt+Tab
 
-- [ ] Unter **System > Alt+Tab-Animation** die Modi **Standard**, **Fächer** und **Würfel** wählen. Standard zeigt den Windows-Fensterwechsel. Fächer zeigt überlappende Karten, Würfel kippt die Karten beim Wechsel seitlich. Die Auswahl bleibt nach Neustart erhalten.
+- [ ] Unter **System > Alt+Tab-Animation** alle acht Modi wählen. Standard zeigt den Windows-Fensterwechsel. Die sieben Animationen beim schnellen Wechsel in beide Richtungen prüfen. Beim Fächer sollen sich die Seitenkarten sichtbar auffächern, beim Würfel sollen die Flächen an der gemeinsamen Kante drehen. Bei Fade-Scale auch Ausblenden per Alt-Loslassen und Esc prüfen. Die Auswahl bleibt nach Neustart erhalten. Eine Installation mit dem alten Einstellungsschlüssel `WindowSwitcher` startet im Standardmodus.
 - [ ] In beiden eigenen Modi Alt gedrückt halten und mehrfach Tab drücken. Umschalt+Alt+Tab läuft rückwärts. Esc bricht ab, Alt loslassen aktiviert das gewählte Fenster. Auch ein minimiertes Fenster auswählen und auf Wiederherstellung prüfen.
 - [ ] Die Animation bei mehreren Monitoren und 150 % Skalierung prüfen. Die Vorschau erscheint auf dem Monitor des aktiven Fensters. Nach dem Wechsel auf Standard oder nach Beenden übernimmt Windows wieder Alt+Tab.
 

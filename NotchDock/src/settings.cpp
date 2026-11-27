@@ -3,6 +3,8 @@
 #include "glass_backdrop.h"
 
 #include <windowsx.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <array>
 #include <utility>
@@ -11,7 +13,7 @@ namespace {
 constexpr wchar_t registry[] = L"Software\\IslandOverlay\\Appearance";
 constexpr wchar_t windowClass[] = L"IslandOverlay.Appearance";
 constexpr int width = 662;
-constexpr int height = 407;
+constexpr int height = 439;
 constexpr int contentLeft = 158;
 constexpr int closeLeft = width - 36;
 constexpr int sidebarTop = 53;
@@ -35,9 +37,22 @@ constexpr int startupSwitchHeight = 24;
 constexpr int maximizeSwitchTop = 130;
 constexpr int gameSwitchTop = 203;
 constexpr int switcherTop = 306;
-constexpr int switcherChoiceWidth = 101;
-constexpr int switcherChoiceStep = 108;
-constexpr PCWSTR switcherLabels[]{L"Standard", L"F\u00e4cher", L"W\u00fcrfel"};
+constexpr int switcherColumns = 4;
+constexpr int switcherChoiceWidth = 112;
+constexpr int switcherChoiceStep = 120;
+constexpr int switcherRowStep = 32;
+constexpr int switcherChoiceHeight = 26;
+constexpr wchar_t uploadFolderKey[] = L"PhoneReceiveFolder";
+constexpr int folderButtonTop = 387;
+constexpr int folderButtonBottom = 413;
+constexpr int folderResetLeft = contentLeft + 138;
+constexpr PCWSTR switcherLabels[]{L"Standard", L"Coverflow", L"Snap-Zoom", L"Gleitschiene",
+                                 L"Spring", L"Fade-Scale", L"F\u00E4cher", L"W\u00FCrfel"};
+constexpr RECT switcherChoice(int index) {
+    const int left = contentLeft + index % switcherColumns * switcherChoiceStep;
+    const int top = switcherTop + index / switcherColumns * switcherRowStep;
+    return {left, top, left + switcherChoiceWidth, top + switcherChoiceHeight};
+}
 constexpr wchar_t startupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 // Preserve the existing Windows startup registration identity.
 constexpr wchar_t startupName[] = L"Komma";
@@ -118,6 +133,13 @@ void setPerPixelSurface(HWND window, bool glass) {
 }
 
 void Settings::load() {
+    std::wstring folder(32768, L'\0');
+    DWORD bytes = static_cast<DWORD>(folder.size() * sizeof(wchar_t));
+    if (RegGetValueW(HKEY_CURRENT_USER, registry, uploadFolderKey, RRF_RT_REG_SZ,
+            nullptr, folder.data(), &bytes) == ERROR_SUCCESS) {
+        folder.resize(wcslen(folder.c_str()));
+        uploadFolder = std::move(folder);
+    }
     values.shape = static_cast<Appearance::Shape>(readValue(L"Shape", 1, ARRAYSIZE(shape)));
     values.theme = static_cast<Appearance::Theme>(readValue(L"Theme", 0, ARRAYSIZE(themes)));
     values.visualizer = static_cast<Appearance::Visualizer>(readValue(L"Visualizer", 0, ARRAYSIZE(visualizers)));
@@ -127,7 +149,7 @@ void Settings::load() {
     clockEnabled = readValue(L"DesktopClock", 0, 2) != 0;
     values.maximizeBehindDock = readValue(L"MaximizeBehindDock", 0, 2) != 0;
     values.gameStrip = readValue(L"GameStrip", 0, 2) != 0;
-    values.switcherStyle = static_cast<WindowSwitcher::Style>(readValue(L"WindowSwitcher", 0, ARRAYSIZE(switcherLabels)));
+    values.switcherStyle = static_cast<WindowSwitcher::Style>(readValue(L"WindowSwitcherStyle", 0, ARRAYSIZE(switcherLabels)));
     for (int i = 0; i < 2; ++i) {
         const auto stored = readValue(shortcutsKeys[i], 0, 0x1000000);
         const UINT modifiers = stored >> 16;
@@ -154,7 +176,7 @@ void Settings::save() const {
     put(L"DesktopClock", clockEnabled ? 1 : 0);
     put(L"MaximizeBehindDock", values.maximizeBehindDock ? 1 : 0);
     put(L"GameStrip", values.gameStrip ? 1 : 0);
-    put(L"WindowSwitcher", static_cast<DWORD>(values.switcherStyle));
+    put(L"WindowSwitcherStyle", static_cast<DWORD>(values.switcherStyle));
     for (int i = 0; i < 2; ++i)
         put(shortcutsKeys[i], (shortcuts[i].modifiers << 16) | shortcuts[i].key);
     RegCloseKey(key);
@@ -273,6 +295,42 @@ int Settings::selected(int row) const {
     }
 }
 
+void Settings::changeReceiveFolder(bool reset) {
+    std::wstring folder;
+    if (!reset) {
+        Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        FILEOPENDIALOGOPTIONS options{};
+        auto result = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(dialog.GetAddressOf()));
+        if (SUCCEEDED(result)) result = dialog->GetOptions(&options);
+        if (SUCCEEDED(result)) result = dialog->SetOptions(options | FOS_PICKFOLDERS |
+            FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        if (SUCCEEDED(result)) result = dialog->SetTitle(L"Empfangsordner f\u00FCr Handy-Dateien");
+        if (SUCCEEDED(result)) result = dialog->Show(window);
+        if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+        if (SUCCEEDED(result)) result = dialog->GetResult(item.GetAddressOf());
+        PWSTR path{};
+        if (SUCCEEDED(result)) result = item->GetDisplayName(SIGDN_FILESYSPATH, &path);
+        if (path) folder.assign(path);
+        CoTaskMemFree(path);
+        if (FAILED(result) || folder.empty()) {
+            feedback = L"Ordner konnte nicht ausgew\u00E4hlt werden.";
+            InvalidateRect(window, nullptr, FALSE);
+            return;
+        }
+    }
+    const auto result = RegSetKeyValueW(HKEY_CURRENT_USER, registry, uploadFolderKey, REG_SZ,
+        folder.c_str(), static_cast<DWORD>((folder.size() + 1) * sizeof(wchar_t)));
+    if (result == ERROR_SUCCESS) {
+        uploadFolder = std::move(folder);
+        feedback = L"Empfangsordner gilt ab der n\u00E4chsten Freigabe.";
+    } else {
+        feedback = L"Empfangsordner konnte nicht gespeichert werden.";
+    }
+    InvalidateRect(window, nullptr, FALSE);
+}
+
 void Settings::pick(int x, int y) {
     if (x >= px(closeLeft) && y < px(36)) { close(); return; }
     if (x >= px(12) && x < px(contentLeft - 18)) {
@@ -308,6 +366,12 @@ void Settings::pick(int x, int y) {
         return;
     }
     if (section == systemSection) {
+        if (y >= px(folderButtonTop) && y < px(folderButtonBottom)) {
+            if (x >= px(contentLeft) && x < px(contentLeft + 130)) changeReceiveFolder(false);
+            if (!uploadFolder.empty() && x >= px(folderResetLeft) && x < px(folderResetLeft + 98))
+                changeReceiveFolder(true);
+            return;
+        }
         if (x >= px(startupSwitchLeft) && x < px(startupSwitchLeft + startupSwitchWidth) &&
             y >= px(startupSwitchTop) && y < px(startupSwitchTop + startupSwitchHeight)) {
             const auto result = setStartup(!startsWithWindows());
@@ -329,10 +393,11 @@ void Settings::pick(int x, int y) {
             InvalidateRect(window, nullptr, FALSE);
             if (owner) PostMessageW(owner, changed, 0, 0);
         }
-        if (y >= px(switcherTop) && y < px(switcherTop + 26)) {
+        if (y >= px(switcherTop) && y < px(switcherTop + switcherRowStep + switcherChoiceHeight)) {
             for (int i = 0; i < ARRAYSIZE(switcherLabels); ++i) {
-                const int left = contentLeft + i * switcherChoiceStep;
-                if (x < px(left) || x >= px(left + switcherChoiceWidth)) continue;
+                const auto box = switcherChoice(i);
+                if (x < px(box.left) || x >= px(box.right) ||
+                    y < px(box.top) || y >= px(box.bottom)) continue;
                 values.switcherStyle = static_cast<WindowSwitcher::Style>(i);
                 save();
                 InvalidateRect(window, nullptr, FALSE);
@@ -506,14 +571,25 @@ void Settings::paint() {
         text(L"Alt+Tab-Animation", contentLeft, 252, width - 18, 276, white, true);
         text(L"Windows-Ansicht oder animierter Fensterwechsel.", contentLeft, 276, width - 18, 299, muted);
         for (int i = 0; i < ARRAYSIZE(switcherLabels); ++i) {
-            const int left = contentLeft + i * switcherChoiceStep;
-            const int right = left + switcherChoiceWidth;
+            const auto box = switcherChoice(i);
             const bool active = static_cast<int>(values.switcherStyle) == i;
-            rounded(left, switcherTop, right, switcherTop + 26, 17,
+            rounded(box.left, box.top, box.right, box.bottom, 17,
                 rgb(active ? accent : mixColor(background, accent, 10)));
-            text(switcherLabels[i], left, switcherTop, right, switcherTop + 26,
+            text(switcherLabels[i], box.left, box.top, box.right, box.bottom,
                 active ? rgb(background) : white, false, true);
         }
+        text(L"Empfangsordner f\u00FCr Handy-Dateien", contentLeft, 364, width - 18, 386, white, true);
+        const auto buttonFill = rgb(mixColor(background, accent, 12));
+        rounded(contentLeft, folderButtonTop, contentLeft + 130, folderButtonBottom, 13, buttonFill);
+        text(L"Ordner ausw\u00E4hlen", contentLeft, folderButtonTop, contentLeft + 130,
+             folderButtonBottom, white, false, true);
+        if (!uploadFolder.empty()) {
+            rounded(folderResetLeft, folderButtonTop, folderResetLeft + 98, folderButtonBottom, 13, buttonFill);
+            text(L"Standard", folderResetLeft, folderButtonTop, folderResetLeft + 98,
+                 folderButtonBottom, white, false, true);
+        }
+        text(uploadFolder.empty() ? L"Downloads\\NotchDock" : uploadFolder.c_str(),
+             contentLeft, 414, width - 18, 433, muted);
     }
     SelectObject(dc, previousFont);
     if (heading) DeleteObject(heading);
