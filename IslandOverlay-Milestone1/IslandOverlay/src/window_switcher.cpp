@@ -68,6 +68,7 @@ LRESULT CALLBACK WindowSwitcher::keyboard(int code, WPARAM message, LPARAM data)
         }
         if (key.vkCode == VK_TAB && !released && (key.flags & LLKHF_ALTDOWN) &&
             !down(VK_CONTROL) && !down(VK_LWIN) && !down(VK_RWIN) &&
+            (self->altTab || hasAlternative()) &&
             PostMessageW(self->overlay, stepMessage, down(VK_SHIFT), 0)) {
             self->altTab = self->swallowTabUp = true;
             return 1;
@@ -87,26 +88,52 @@ LRESULT CALLBACK WindowSwitcher::keyboard(int code, WPARAM message, LPARAM data)
     return CallNextHookEx(nullptr, code, message, data);
 }
 
-BOOL CALLBACK WindowSwitcher::collect(HWND candidate, LPARAM context) {
-    auto& self = *reinterpret_cast<WindowSwitcher*>(context);
-    if (!IsWindowVisible(candidate) || candidate == self.overlay || candidate == GetShellWindow()) return TRUE;
+bool WindowSwitcher::eligible(HWND candidate) {
+    if (!IsWindowVisible(candidate) || candidate == GetShellWindow()) return false;
     const auto flags = GetWindowLongPtrW(candidate, GWL_EXSTYLE);
     if ((flags & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) ||
-        (GetWindow(candidate, GW_OWNER) && !(flags & WS_EX_APPWINDOW))) return TRUE;
+        (GetWindow(candidate, GW_OWNER) && !(flags & WS_EX_APPWINDOW))) return false;
     DWORD cloaked{};
-    if (SUCCEEDED(DwmGetWindowAttribute(candidate, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+    return FAILED(DwmGetWindowAttribute(candidate, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || !cloaked;
+}
+
+bool WindowSwitcher::stillAvailable(const Entry& entry) {
+    DWORD process{};
+    return GetWindowThreadProcessId(entry.window, &process) && process == entry.process && eligible(entry.window);
+}
+
+bool WindowSwitcher::hasAlternative() {
+    struct Search { HWND foreground; bool found; } search{GetForegroundWindow(), false};
+    EnumWindows([](HWND candidate, LPARAM context) -> BOOL {
+        auto& match = *reinterpret_cast<Search*>(context);
+        if (candidate != match.foreground && eligible(candidate) && GetWindowTextLengthW(candidate)) {
+            match.found = true;
+            return FALSE;
+        }
         return TRUE;
+    }, reinterpret_cast<LPARAM>(&search));
+    return search.found;
+}
+
+BOOL CALLBACK WindowSwitcher::collect(HWND candidate, LPARAM context) {
+    auto& self = *reinterpret_cast<WindowSwitcher*>(context);
+    if (!eligible(candidate)) return TRUE;
     wchar_t title[260]{};
-    if (!GetWindowTextW(candidate, title, ARRAYSIZE(title))) return TRUE;
-    self.entries.push_back({candidate, title});
+    DWORD process{};
+    if (GetWindowThreadProcessId(candidate, &process) && GetWindowTextW(candidate, title, ARRAYSIZE(title)))
+        self.entries.push_back({candidate, process, title});
     return TRUE;
 }
 
 void WindowSwitcher::step(int nextDirection) {
     if (entries.empty()) {
         const HWND foreground = GetForegroundWindow();
+        initialForeground = foreground;
         EnumWindows(collect, reinterpret_cast<LPARAM>(this));
-        if (entries.empty()) return;
+        if (std::ranges::none_of(entries, [&](const auto& entry) { return entry.window != foreground; })) {
+            finish(false);
+            return;
+        }
         const auto active = std::ranges::find(entries, foreground, &Entry::window);
         if (active != entries.end()) std::rotate(entries.begin(), active, active + 1);
         selected = active != entries.end() || nextDirection < 0 ? 0 : entries.size() - 1;
@@ -126,7 +153,15 @@ void WindowSwitcher::step(int nextDirection) {
     clearThumbnail();
     previous = selected;
     direction = nextDirection;
-    selected = (selected + (direction > 0 ? 1 : entries.size() - 1)) % entries.size();
+    const size_t increment = direction > 0 ? 1 : entries.size() - 1;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        selected = (selected + increment) % entries.size();
+        if (stillAvailable(entries[selected])) break;
+    }
+    if (!stillAvailable(entries[selected])) {
+        finish(false);
+        return;
+    }
     animationStart = GetTickCount64();
     if (!SetTimer(overlay, frameTimer, 15, nullptr)) {
         animationStart = 0;
@@ -137,7 +172,19 @@ void WindowSwitcher::step(int nextDirection) {
 }
 
 void WindowSwitcher::finish(bool select) {
-    const HWND target = select && !entries.empty() ? entries[selected].window : nullptr;
+    HWND target{};
+    if (select && !entries.empty()) {
+        const size_t increment = direction > 0 ? 1 : entries.size() - 1;
+        for (size_t i = 0, index = selected; i < entries.size(); ++i, index = (index + increment) % entries.size()) {
+            const auto& entry = entries[index];
+            if (!stillAvailable(entry)) continue;
+            if (entry.window == initialForeground && index != selected) continue;
+            target = entry.window;
+            break;
+        }
+    }
+    altTab = false;
+    initialForeground = nullptr;
     clearThumbnail();
     if (overlay) {
         KillTimer(overlay, frameTimer);

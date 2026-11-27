@@ -1,4 +1,6 @@
 #include "controls.h"
+#include "diagnostics.h"
+#include "display_brightness.h"
 
 #include <highlevelmonitorconfigurationapi.h>
 #include <physicalmonitorenumerationapi.h>
@@ -8,6 +10,9 @@
 #include <winrt/Windows.Devices.Radios.h>
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <thread>
+#include <utility>
 #include <mutex>
 #include <vector>
 
@@ -56,8 +61,10 @@ struct Controls::Radios {
                         if (auto current = weak.lock()) current->notify();
                     });
             }
+        } catch (const winrt::hresult_error& error) {
+            diagnostics::log(diagnostics::Event::RadioEnumeration, diagnostics::Domain::HResult, error.code());
         } catch (...) {
-            OutputDebugStringW(L"IslandOverlay: radio enumeration failed.\n");
+            diagnostics::log(diagnostics::Event::RadioEnumeration, diagnostics::Domain::Internal, 1);
         }
         model->loading = false;
         model->notify();
@@ -93,6 +100,93 @@ struct Controls::Radios {
     }
 };
 
+struct Controls::BrightnessWorker {
+    struct Device {
+        DisplayBrightness internal;
+        HANDLE physical{};
+        DWORD minimum{}, maximum{};
+        std::optional<float> level;
+
+        ~Device() { close(); }
+        void close() {
+            if (physical) DestroyPhysicalMonitor(std::exchange(physical, nullptr));
+            internal.close();
+            level.reset();
+        }
+
+        void open(HMONITOR monitor) {
+            close();
+            level = internal.open(monitor);
+            if (level) return;
+            DWORD count{};
+            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &count) || !count) return;
+            std::vector<PHYSICAL_MONITOR> monitors(count);
+            if (!GetPhysicalMonitorsFromHMONITOR(monitor, count, monitors.data())) return;
+            for (const auto& entry : monitors) {
+                DWORD current{};
+                if (!physical && GetMonitorBrightness(entry.hPhysicalMonitor, &minimum, &current, &maximum) &&
+                    maximum > minimum) {
+                    physical = entry.hPhysicalMonitor;
+                    level = static_cast<float>(std::clamp(current, minimum, maximum) - minimum) /
+                        static_cast<float>(maximum - minimum);
+                } else DestroyPhysicalMonitor(entry.hPhysicalMonitor);
+            }
+        }
+
+        void set(float value) {
+            if (!level) return;
+            if (physical) {
+                const auto hardwareValue = minimum + static_cast<DWORD>(std::lround(value * (maximum - minimum)));
+                if (SetMonitorBrightness(physical, hardwareValue)) level = value;
+            } else if (internal.set(value)) level = value;
+        }
+    };
+
+    std::mutex mutex;
+    std::condition_variable_any ready;
+    std::optional<HMONITOR> openTarget;
+    std::optional<float> desired;
+    std::optional<float> result;
+    HWND owner{};
+    UINT message{};
+    unsigned generation{};
+    bool closeRequested{}, resultReady{};
+    std::jthread thread;
+
+    BrightnessWorker() : thread([this](std::stop_token stop) { run(stop); }) {}
+
+    void run(std::stop_token stop) {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            Device device;
+            while (!stop.stop_requested()) {
+                std::unique_lock lock(mutex);
+                if (!ready.wait(lock, stop, [&] { return openTarget || desired || closeRequested; })) break;
+                const auto target = std::exchange(openTarget, std::nullopt);
+                const auto value = std::exchange(desired, std::nullopt);
+                const bool close = std::exchange(closeRequested, false);
+                const auto request = generation;
+                lock.unlock();
+                try {
+                    if (target && SUCCEEDED(com)) device.open(*target);
+                    if (value) device.set(*value);
+                    if (close) device.close();
+                } catch (...) {
+                    device.close();
+                }
+                lock.lock();
+                if (owner && generation == request && !desired) {
+                    result = device.level;
+                    resultReady = true;
+                    PostMessageW(owner, message, 0, 0);
+                }
+            }
+        }
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+};
+
+Controls::Controls() = default;
 Controls::~Controls() { close(); }
 
 void Controls::open(HMONITOR monitor, HWND window, UINT message) {
@@ -103,31 +197,35 @@ void Controls::open(HMONITOR monitor, HWND window, UINT message) {
     radios->window = window;
     radios->message = message;
     Radios::load(radios);
-    level = internalDisplay.open(monitor);
-    if (level) return;
-    DWORD count{};
-    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &count) || !count) return;
-    std::vector<PHYSICAL_MONITOR> monitors(count);
-    if (!GetPhysicalMonitorsFromHMONITOR(monitor, count, monitors.data())) return;
-    for (const auto& physical : monitors) {
-        DWORD current{};
-        if (!display && GetMonitorBrightness(physical.hPhysicalMonitor, &minimum, &current, &maximum)
-            && maximum > minimum) {
-            display = physical.hPhysicalMonitor;
-            level = static_cast<float>(std::clamp(current, minimum, maximum) - minimum) /
-                static_cast<float>(maximum - minimum);
-        } else {
-            DestroyPhysicalMonitor(physical.hPhysicalMonitor);
-        }
+    try {
+        if (!brightnessWorker) brightnessWorker = std::make_unique<BrightnessWorker>();
+        auto& worker = *brightnessWorker;
+        const std::lock_guard lock(worker.mutex);
+        ++worker.generation;
+        worker.owner = window;
+        worker.message = message;
+        worker.openTarget = monitor;
+        worker.desired.reset();
+        worker.closeRequested = false;
+        worker.resultReady = false;
+        worker.ready.notify_one();
+    } catch (...) {
+        diagnostics::log(diagnostics::Event::BrightnessWorker, diagnostics::Domain::Internal, 1);
     }
 }
 
 void Controls::close() {
     if (radios) radios->detach();
     radios.reset();
-    if (display) DestroyPhysicalMonitor(display);
-    display = nullptr;
-    internalDisplay.close();
+    if (brightnessWorker) {
+        auto& worker = *brightnessWorker;
+        const std::lock_guard lock(worker.mutex);
+        worker.owner = nullptr;
+        worker.openTarget.reset();
+        worker.resultReady = false;
+        worker.closeRequested = true;
+        worker.ready.notify_one();
+    }
     level.reset();
 }
 
@@ -139,12 +237,20 @@ void Controls::refreshPower() {
 }
 
 void Controls::setBrightness(float value) {
-    if (!display) {
-        if (internalDisplay.set(value)) level = value;
-        return;
-    }
-    const auto desired = minimum + static_cast<DWORD>(std::lround(value * static_cast<float>(maximum - minimum)));
-    if (SetMonitorBrightness(display, desired)) level = value;
+    if (!brightnessWorker || !level || !std::isfinite(value)) return;
+    auto& worker = *brightnessWorker;
+    const std::lock_guard lock(worker.mutex);
+    level = std::clamp(value, 0.0f, 1.0f);
+    worker.desired = level;
+    worker.resultReady = false;
+    worker.ready.notify_one();
+}
+
+void Controls::receiveBrightness() {
+    if (!brightnessWorker) return;
+    auto& worker = *brightnessWorker;
+    const std::lock_guard lock(worker.mutex);
+    if (std::exchange(worker.resultReady, false)) level = worker.result;
 }
 
 bool Controls::radioOn(bool bluetooth) const {

@@ -13,7 +13,7 @@ public:
     void configure(HINSTANCE instance, Style style);
 
 private:
-    struct Entry { HWND window; std::wstring title; };
+    struct Entry { HWND window; DWORD process; std::wstring title; };
     struct Card {
         size_t index;
         bool active;
@@ -25,6 +25,9 @@ private:
     static LRESULT CALLBACK keyboard(int code, WPARAM message, LPARAM data);
     static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM wp, LPARAM lp);
     static BOOL CALLBACK collect(HWND candidate, LPARAM self);
+    static bool hasAlternative();
+    static bool eligible(HWND candidate);
+    static bool stillAvailable(const Entry& entry);
     void step(int direction);
     void finish(bool select);
     void updateCards();
@@ -34,7 +37,7 @@ private:
 
     Style style{Style::Standard};
     HHOOK hook{};
-    HWND overlay{};
+    HWND overlay{}, initialForeground{};
     HTHUMBNAIL thumbnail{};
     std::vector<Entry> entries;
     std::vector<Card> cards;

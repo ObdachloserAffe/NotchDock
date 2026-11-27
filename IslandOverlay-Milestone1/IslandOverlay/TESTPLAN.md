@@ -12,7 +12,7 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
   .\build-vs2022-album-backdrop\Release\NotchDock.exe
   ```
 
-- [ ] Beim Start bleibt das bisherige Fenster aktiv. Die kompakte Graphite-Pille sitzt oben mittig. Kein Taskleisteneintrag.
+- [ ] Beim Start bleibt das bisherige Fenster aktiv. Die kompakte schwarze Pille sitzt oben mittig. Kein Taskleisteneintrag.
 - [ ] Zweite Instanz mit und ohne --no-taskbar starten. Sie beendet sich ohne eigenes Fenster. Die erste Instanz reagiert weiterhin auf den Hotkey.
 
 ## Hover und Eingabe
@@ -53,7 +53,7 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 - [ ] Einen Titel mit gültiger Timeline und Seek-Unterstützung abspielen. Der Balken läuft nur aufgeklappt mit und bleibt beim Pausieren stehen. Auf eine Zielposition klicken und den Balken mit gedrückter Maustaste ziehen. Die Vorschau folgt dem Zeiger und beim Loslassen springt der Player zur gewählten Position. Der Editor oder Browser bleibt aktiv. Den Test bei 100 % und 150 % Skalierung wiederholen.
 - [ ] Eine Session ohne gültige Timeline öffnen. Der Balken bleibt verborgen. Liefert die Sitzung eine Timeline ohne Seek-Unterstützung, bleibt der Balken sichtbar und reagiert nicht auf Klicks.
 - [ ] Im Musik-Tab den Lautstärkebalken anklicken und ziehen. Die Lautstärke des Standard-Ausgabegeräts folgt dem Regler. Das Lautsprechersymbol schaltet stumm und wieder laut. Externe Lautstärkeänderungen und einen Wechsel des Standard-Ausgabegeräts bei offenem Musik-Tab prüfen. Der Editor behält bei passiv geöffneter Island den Fokus.
-- [ ] Die 60-s-CPU-Aufzeichnung aus dem vorigen Abschnitt eingeklappt ohne Wiedergabe, eingeklappt mit laufender Wiedergabe und aufgeklappt mit pausierter Wiedergabe wiederholen. Der kompakte Indikator darf nur während laufender Wiedergabe alle 125 ms aktualisieren. Beim Einklappen endet der Fortschrittstimer sofort. Aufgeklappt bei laufender Wiedergabe mit gültiger Timeline läuft das Fortschrittsupdate im 250-ms-Takt.
+- [ ] Die 60-s-CPU-Aufzeichnung aus dem vorigen Abschnitt eingeklappt ohne Wiedergabe, eingeklappt mit laufender Wiedergabe und aufgeklappt mit pausierter Wiedergabe wiederholen. Der kompakte Indikator darf nur während laufender Wiedergabe alle 50 ms aktualisieren. Beim Einklappen endet der Fortschrittstimer sofort. Aufgeklappt bei laufender Wiedergabe mit gültiger Timeline läuft das Fortschrittsupdate im 250-ms-Takt.
 
 ## Milestone 3 · Dateiablage
 
@@ -63,8 +63,10 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 - [ ] Eine abgelegte Datei in einen anderen Explorer-Ordner ziehen und eine zweite Datei auf eine Anwendung ziehen, die Dateidrops akzeptiert. Die Zieldatei bzw. das Öffnen in der Anwendung prüfen. Der Quellpfad und der Ablageeintrag bleiben erhalten. Einen Ausgangs-Drag mit Esc abbrechen.
 - [ ] Eine Quelldatei außerhalb der Island verschieben oder löschen. Beim erneuten Öffnen der Ablage erscheint **Fehlt**. Eine fehlende Datei lässt sich nicht herausziehen, aber mit **×** aus der Ablage entfernen. **Leeren** entfernt alle Einträge. In beiden Fällen bleiben die vorhandenen Quelldateien auf dem Datenträger. Nach einem Neustart ist die Ablage leer.
 - [ ] Im aktiven Editor oder Browser per Hover öffnen. Die Tabs wechseln, einen Eintrag entfernen und die Ablage leeren. Danach direkt im ursprünglichen Fenster tippen. Fokus, Hit-Flächen und Drag-and-Drop bei 100 % und 150 % prüfen.
-- [ ] Zwei Testdateien in die Ablage legen und **Handy-Transfer** wählen. Die Ablage bleibt sichtbar, der QR-Code erscheint in der Karte rechts. Den Code bei 100 % und 150 % vom Smartphone im selben lokalen Netz scannen. Die Downloadseite zeigt genau die freigegebenen Dateien. Inhalt und Dateinamen inklusive Unicode nach dem Download prüfen.
+- [ ] Zwei Testdateien in die Ablage legen und **Handy-Transfer** wählen. Die Ablage bleibt sichtbar, der QR-Code erscheint in der Karte rechts. Den Code bei 100 % und 150 % vom Smartphone im selben lokalen Netz scannen. Vor der Kopplung darf die Seite keine Dateinamen anzeigen und direkte Downloads und Uploads müssen verweigert werden. Den sechsstelligen Code aus der Notch eingeben. Danach zeigt die Seite die freigegebenen Dateien. Inhalt und Dateinamen inklusive Unicode nach dem Download prüfen.
 - [ ] Handy-Transfer bei leerer Ablage öffnen. Im Handy-Browser über **An PC senden** zwei Dateien auswählen, darunter eine mit Unicode-Dateiname. Inhalt unter **Downloads\NotchDock** vergleichen und beide Einträge in der Ablage prüfen. Dieselbe Datei erneut senden, ursprüngliche Datei bleibt erhalten. Bei abgebrochener Übertragung darf kein Eintrag erscheinen.
+- [ ] Den Kopplungscode fünfmal falsch eingeben. Die Notch zeigt die Sperre. Nach Neuöffnen muss ein bisheriges Browser-Cookie ungültig sein. Ein zweiter Browser ohne Cookie erhält keinen Zugriff.
+- [ ] Nach Empfang den Stream Zone.Identifier mit ZoneId=3 prüfen. Auf einem Ziel ohne alternative Datenströme muss der Upload mit einer verständlichen Meldung fehlschlagen. Die Datei darf weder in der Ablage erscheinen noch im Zielordner veröffentlicht oder automatisch geöffnet werden.
 - [ ] **Fertig** oder **×** wählen und die Seite erneut aufrufen. Die Verbindung endet ebenfalls nach fünf Minuten oder beim Beenden von NotchDock. Ohne lesbare Dateien oder lokales IPv4 zeigt die Notch eine Fehlermeldung.
 - [ ] Bei sichtbarer QR-Karte zu Explorer oder ChatGPT wechseln. Die kompakte oder ausgefahrene Notch bleibt vor dem jeweils aktiven Fenster, das weiterhin den Tastaturfokus hat.
 - [ ] Die 60-s-CPU-Aufzeichnung mit gefüllter, aufgeklappter Ablage und nach dem Einklappen wiederholen. Ohne Eingabe oder Drag dürfen keine periodischen Shelf-Timer oder Render-Aufrufe auftreten. Nach einem abgebrochenen Drag prüfen, dass auch der Timer zum Öffnen beim Darüberziehen beendet ist.
@@ -78,7 +80,7 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 
 - [ ] Auf Uhrzeit oder Datum in der NotchDock-Taskleiste klicken. Der Windows-Kalender öffnet sich. Erneut klicken und prüfen, dass sich die Ansicht schließt.
 
-- [ ] Eine laufende Island vor dem manuellen Test regulär beenden. Die Testversion ohne Parameter starten. Die Graphite-Leiste liegt mittig am unteren Rand des Hauptmonitors und die dortige Windows-Taskleiste wird ausgeblendet. Mit `--no-taskbar` erscheint nur die obere Island.
+- [ ] Eine laufende Island vor dem manuellen Test regulär beenden. Die Testversion ohne Parameter starten. Die schwarze Leiste liegt mittig am unteren Rand des Hauptmonitors und die dortige Windows-Taskleiste wird ausgeblendet. Mit `--no-taskbar` erscheint nur die obere Island.
 
   ```powershell
   cmake -S . -B build-vs2022-album-backdrop -G "Visual Studio 17 2022" -A x64
@@ -145,3 +147,17 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
 - [ ] Unter **System > Alt+Tab-Animation** die Modi **Standard**, **Fächer** und **Würfel** wählen. Standard zeigt den Windows-Fensterwechsel. Fächer zeigt überlappende Karten, Würfel kippt die Karten beim Wechsel seitlich. Die Auswahl bleibt nach Neustart erhalten.
 - [ ] In beiden eigenen Modi Alt gedrückt halten und mehrfach Tab drücken. Umschalt+Alt+Tab läuft rückwärts. Esc bricht ab, Alt loslassen aktiviert das gewählte Fenster. Auch ein minimiertes Fenster auswählen und auf Wiederherstellung prüfen.
 - [ ] Die Animation bei mehreren Monitoren und 150 % Skalierung prüfen. Die Vorschau erscheint auf dem Monitor des aktiven Fensters. Nach dem Wechsel auf Standard oder nach Beenden übernimmt Windows wieder Alt+Tab.
+
+## Wiederherstellung und asynchrone Gerätezugriffe
+
+- [ ] In einer separaten Testkopie zwei aufeinanderfolgende Laufzeitfehler in redraw() simulieren. Die App, NotchDock-Taskleiste und eine laufende Aufnahme bleiben aktiv. Die Notch zeichnet sich nach den verzögerten Versuchen neu. Bei Glas ist die Notch zunächst deckend. Ein Layout- oder Darstellungswechsel versucht wieder Glas.
+- [ ] Während einer Live-Vorschau das Quellfenster maximieren, wiederherstellen und erneut vergrößern. Das bewegte Bild soll nach der Größenänderung ohne erneuten Hover weiterlaufen.
+- [ ] Die Kameravorschau schnell mehrmals öffnen und schließen oder das Gerät wechseln. Die letzte Auswahl soll sichtbar werden. Nach dem Schließen dürfen keine alten Kamerabilder mehr eintreffen.
+- [ ] Mit nur einem geeigneten Anwendungsfenster Alt+Tab in einem eigenen Modus testen. Windows übernimmt das Kürzel. Bei mehreren Fenstern das aktuell vorgeschlagene Fenster vor dem Loslassen von Alt schließen. Der Umschalter verwendet ein verbleibendes geeignetes Fenster oder schließt sich ohne Fokuswechsel.
+- [ ] Helligkeit auf einem langsamen DDC/CI-Display schnell verändern. Die Oberfläche muss weiterhin reagieren und der zuletzt gewählte Wert wird übernommen. Während eines blockierten Handy-Uploads die Freigabe schließen. Die Karte muss sofort bedienbar bleiben und die Verbindung sich beenden.
+
+## Songtext-Retry, Clipboard-Worker und Diagnose
+
+- [ ] Den HTTPS-Abruf mit einem vorübergehenden Verbindungsfehler und einer HTTP-429-Antwort prüfen. Für denselben Titel folgt ein begrenzter Neuversuch. Bei Retry-After darf der nächste Request erst nach der angegebenen Pause stattfinden. Nach ausgeschöpften Versuchen **Erneut versuchen** anklicken.
+- [ ] Ein großes Bild und einen anderen Inhalt während der Dekodierung kopieren. Die Notch muss weiterhin auf Eingaben reagieren. Einträge und Miniaturen müssen nach Fertigstellung sichtbar sein. Ein während des Leeren-Vorgangs ausstehender Eintrag darf den Verlauf nicht wieder befüllen.
+- [ ] Fehler in Songtext-, Transfer- und Grafikpfaden auslösen und das lokale Diagnoseverzeichnis prüfen. Nur UTC-Zeit, Modul, Ereignisname, Code-Typ und numerischer Code dürfen erscheinen. Größenlimit und eine automatische Rotation prüfen.

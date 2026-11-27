@@ -1,5 +1,53 @@
+# CMake, Visual Studio and local build trees
 build/
 build-*/
-.vs/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
 CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+.vs/
 *.user
+*.suo
+
+# Compiled outputs and release packages
+*.obj
+*.o
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.msi
+/Release/
+/Debug/
+/dist/
+/artifacts/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!.env.template
+*.pfx
+*.p12
+*.key
+
+# Logs, recordings, user data and temporary files
+*.log
+*.dmp
+*.tmp
+*.temp
+*.part
+*.bak
+*~
+/tmp/
+/downloads/
+/recordings/
+/captures/
+Thumbs.db
+Desktop.ini

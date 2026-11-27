@@ -3,6 +3,7 @@
 #include <iphlpapi.h>
 
 #include "dock.h"
+#include "diagnostics.h"
 #include "palette.h"
 #include "settings.h"
 #include "glass.h"
@@ -174,7 +175,7 @@ void shortcut(WORD key = 0, bool withAlt = false) {
     if (withAlt) add(VK_LMENU, KEYEVENTF_KEYUP);
     add(VK_LWIN, KEYEVENTF_KEYUP);
     if (SendInput(count, inputs, sizeof(INPUT)) != count) {
-        OutputDebugStringW(L"IslandOverlay dock: shell shortcut was blocked.\n");
+        diagnostics::log(diagnostics::Event::DockShortcut, diagnostics::Domain::Win32, GetLastError());
     }
 }
 
@@ -648,6 +649,7 @@ struct Dock::State {
         Handle parent(parentHandle, CloseHandle);
         wchar_t executable[32768]{};
         const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+        if (!length || length >= ARRAYSIZE(executable)) return false;
         std::wstring command = L"\"";
         command += executable;
         command += L"\" --recover-taskbar ";
@@ -661,7 +663,6 @@ struct Dock::State {
         command += L" " + std::to_wstring(originalTrayState);
         command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(areaEvent.get()));
         command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(ready.get()));
-        if (!length || length >= ARRAYSIZE(executable)) return false;
 
         SIZE_T attributeBytes{};
         InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
@@ -689,6 +690,7 @@ struct Dock::State {
         if (WaitForMultipleObjects(ARRAYSIZE(startupSignals), startupSignals, FALSE, readyTimeoutMs) !=
                 WAIT_OBJECT_0 + 1 || WaitForSingleObject(recovery.get(), 0) != WAIT_TIMEOUT) {
             SetEvent(event.get());
+            SetLastError(ERROR_NOT_READY);
             return false;
         }
         nativeTaskbar = bar;
@@ -1551,7 +1553,7 @@ struct Dock::State {
             const auto path = app.packaged ? L"shell:AppsFolder\\" + app.launcher : app.launcher;
             if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", path.c_str(),
                     nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
-                OutputDebugStringW(L"IslandOverlay dock: pinned app could not be opened.\n");
+                diagnostics::log(diagnostics::Event::DockShortcut, diagnostics::Domain::Win32, GetLastError());
             }
             break;
         }
@@ -1680,7 +1682,9 @@ struct Dock::State {
 };
 
 Dock::Dock() = default;
-Dock::~Dock() {
+Dock::~Dock() { close(); }
+
+void Dock::close() {
     if (state && state->window) DestroyWindow(state->window);
 }
 
@@ -1727,11 +1731,15 @@ bool Dock::open(HINSTANCE instance, HWND owner, Media& media) {
     state->refresh();
     state->watchNetwork();
     state->updateClock();
-    ShowWindow(state->window, SW_SHOWNOACTIVATE);
     if (!state->hideNativeTaskbar()) {
-        OutputDebugStringW(L"IslandOverlay: could not start Windows taskbar recovery.\n");
+        const auto error = GetLastError();
+        diagnostics::log(diagnostics::Event::DockRecovery, diagnostics::Domain::Win32, error);
+        DestroyWindow(state->window);
+        SetLastError(error);
+        return false;
     }
     state->layout();
+    ShowWindow(state->window, SW_SHOWNOACTIVATE);
     return true;
 }
 

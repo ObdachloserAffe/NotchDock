@@ -20,12 +20,12 @@ public:
     bool active() const { return state != nullptr; }
     const Qr& code() const { return qr; }
     const std::wstring& error() const { return failure; }
-    size_t count() const;
+    std::wstring status() const;
 
 private:
     struct State;
     std::unique_ptr<State> state;
-    std::vector<std::wstring> received;
+    std::vector<std::unique_ptr<State>> stopping;
     Qr qr{};
     std::wstring failure;
 };

@@ -20,11 +20,13 @@ struct WindowPreviewCapture::State {
     winrt::com_ptr<ID3D11Device> device;
     winrt::com_ptr<ID3D11DeviceContext> context;
     winrt::com_ptr<ID3D11Texture2D> readback;
+    Direct3D11::IDirect3DDevice captureDevice{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
     GraphicsCaptureSession session{nullptr};
     SIZE preview{};
     SizeInt32 capture{};
     std::vector<UINT32> pixels;
+    bool readbackPending{};
 
     ~State() {
         try { if (session) session.Close(); } catch (...) {}
@@ -50,7 +52,8 @@ bool WindowPreviewCapture::start(HWND source, SIZE size) {
         winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(next->device.as<IDXGIDevice>().get(), inspectable.put()));
         next->capture = item.Size();
         next->preview = size;
-        next->pool = Direct3D11CaptureFramePool::CreateFreeThreaded(inspectable.as<Direct3D11::IDirect3DDevice>(),
+        next->captureDevice = inspectable.as<Direct3D11::IDirect3DDevice>();
+        next->pool = Direct3D11CaptureFramePool::CreateFreeThreaded(next->captureDevice,
             DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, next->capture);
         next->session = next->pool.CreateCaptureSession(item);
         try { next->session.IsCursorCaptureEnabled(false); } catch (...) {}
@@ -64,13 +67,37 @@ bool WindowPreviewCapture::update() {
     if (!state) return false;
     try {
         auto& data = *state;
+        bool updated = false;
+        if (data.readbackPending) {
+            data.pixels.resize(static_cast<size_t>(data.preview.cx) * data.preview.cy);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            const auto result = data.context->Map(data.readback.get(), 0, D3D11_MAP_READ,
+                                                  D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            if (result == DXGI_ERROR_WAS_STILL_DRAWING) return false;
+            winrt::check_hresult(result);
+            for (int y = 0; y < data.preview.cy; ++y) {
+                const auto row = static_cast<size_t>(y) * data.capture.Height / data.preview.cy;
+                const auto* colors = reinterpret_cast<const UINT32*>(
+                    static_cast<const BYTE*>(mapped.pData) + row * mapped.RowPitch);
+                for (int x = 0; x < data.preview.cx; ++x) {
+                    data.pixels[static_cast<size_t>(y) * data.preview.cx + x] =
+                        colors[static_cast<size_t>(x) * data.capture.Width / data.preview.cx];
+                }
+            }
+            data.context->Unmap(data.readback.get(), 0);
+            data.readbackPending = false;
+            updated = true;
+        }
         auto frame = data.pool.TryGetNextFrame();
-        if (!frame) return false;
+        if (!frame) return updated;
         const auto content = frame.ContentSize();
         if (content.Width != data.capture.Width || content.Height != data.capture.Height) {
             frame.Close();
-            stop();
-            return false;
+            if (content.Width <= 0 || content.Height <= 0) return updated;
+            data.pool.Recreate(data.captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content);
+            data.capture = content;
+            data.readback = nullptr;
+            return updated;
         }
         const auto access = frame.Surface().as<IDirect3DDxgiInterfaceAccess>();
         winrt::com_ptr<ID3D11Texture2D> source;
@@ -84,18 +111,11 @@ bool WindowPreviewCapture::update() {
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             winrt::check_hresult(data.device->CreateTexture2D(&desc, nullptr, data.readback.put()));
         }
-        data.pixels.resize(static_cast<size_t>(data.preview.cx) * data.preview.cy);
         data.context->CopyResource(data.readback.get(), source.get());
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        winrt::check_hresult(data.context->Map(data.readback.get(), 0, D3D11_MAP_READ, 0, &mapped));
-        for (int y = 0; y < data.preview.cy; ++y) {
-            const auto row = static_cast<size_t>(y) * content.Height / data.preview.cy;
-            const auto* colors = reinterpret_cast<const UINT32*>(static_cast<const BYTE*>(mapped.pData) + row * mapped.RowPitch);
-            for (int x = 0; x < data.preview.cx; ++x)
-                data.pixels[static_cast<size_t>(y) * data.preview.cx + x] = colors[static_cast<size_t>(x) * content.Width / data.preview.cx];
-        }
-        data.context->Unmap(data.readback.get(), 0);
-        return true;
+        // Submit this copy now and read it on a later tick without waiting for the GPU.
+        data.context->Flush();
+        data.readbackPending = true;
+        return updated;
     } catch (...) { stop(); return false; }
 }
 

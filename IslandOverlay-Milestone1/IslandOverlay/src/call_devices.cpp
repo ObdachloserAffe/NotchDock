@@ -1,4 +1,5 @@
 #include "call_devices.h"
+#include "diagnostics.h"
 
 #include <audioclient.h>
 #include <endpointvolume.h>
@@ -158,6 +159,39 @@ struct CallDevices::State {
     bool mediaFoundation{};
 
     std::shared_ptr<CameraSession> camera;
+    struct CameraRequest {
+        std::shared_ptr<CameraSession> session;
+        std::wstring id;
+    };
+    std::mutex cameraQueueMutex;
+    std::condition_variable_any cameraReady;
+    std::optional<CameraRequest> cameraRequest;
+    std::jthread cameraWorker;
+
+    void runCamera(std::stop_token stop) {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool initialized = SUCCEEDED(com) && SUCCEEDED(MFStartup(MF_VERSION));
+        while (!stop.stop_requested()) {
+            std::unique_lock lock(cameraQueueMutex);
+            if (!cameraReady.wait(lock, stop, [&] { return cameraRequest.has_value(); })) break;
+            auto request = std::exchange(cameraRequest, std::nullopt);
+            lock.unlock();
+            auto& session = *request->session;
+            if (session.stop.stop_requested()) continue;
+            bool success = false;
+            if (initialized) {
+                try { success = readCamera(request->id, session); } catch (...) {}
+            }
+            if (!success && !session.stop.stop_requested()) {
+                diagnostics::log(diagnostics::Event::CameraCapture,
+                                 FAILED(com) ? diagnostics::Domain::HResult : diagnostics::Domain::Internal,
+                                 FAILED(com) ? static_cast<DWORD>(com) : 1);
+                session.notify(CameraStatus::Failed);
+            }
+        }
+        if (initialized) MFShutdown();
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
     std::shared_ptr<const Frame> displayed;
     CameraStatus shown{CameraStatus::Closed};
 
@@ -299,6 +333,10 @@ struct CallDevices::State {
 CallDevices::CallDevices() : state(std::make_unique<State>()) {}
 CallDevices::~CallDevices() {
     close();
+    if (state->cameraWorker.joinable()) {
+        state->cameraWorker.request_stop();
+        state->cameraWorker.join();
+    }
     if (state->mediaFoundation) MFShutdown();
 }
 
@@ -400,18 +438,16 @@ void CallDevices::preview(HWND window, UINT message) {
     state->camera = camera;
     state->shown = CameraStatus::Starting;
     try {
-        std::thread([camera, id] {
-            const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            bool success = false;
-            if (SUCCEEDED(com)) {
-                if (SUCCEEDED(MFStartup(MF_VERSION))) {
-                    try { success = State::readCamera(id, *camera); } catch (...) {}
-                    MFShutdown();
-                }
-                CoUninitialize();
-            }
-            if (!success && !camera->stop.stop_requested()) camera->notify(CameraStatus::Failed);
-        }).detach();
+        if (!state->cameraWorker.joinable()) {
+            state->cameraWorker = std::jthread([model = state.get()](std::stop_token stop) {
+                model->runCamera(stop);
+            });
+        }
+        {
+            const std::lock_guard lock(state->cameraQueueMutex);
+            state->cameraRequest = State::CameraRequest{camera, id};
+        }
+        state->cameraReady.notify_one();
     } catch (...) {
         state->shown = CameraStatus::Failed;
         state->camera.reset();
@@ -419,6 +455,10 @@ void CallDevices::preview(HWND window, UINT message) {
 }
 
 void CallDevices::stopPreview() {
+    {
+        const std::lock_guard lock(state->cameraQueueMutex);
+        state->cameraRequest.reset();
+    }
     if (auto camera = std::exchange(state->camera, nullptr)) {
         const std::lock_guard lock(camera->mutex);
         camera->window = nullptr;

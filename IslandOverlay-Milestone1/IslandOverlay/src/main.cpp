@@ -1,3 +1,4 @@
+#include "diagnostics.h"
 #include <windows.h>
 #include <ole2.h>
 #include <shellapi.h>
@@ -44,7 +45,6 @@ constexpr UINT_PTR animationTimer = 1;
 constexpr UINT_PTR progressTimer = 2;
 constexpr UINT_PTR dropHoverTimer = 3;
 constexpr UINT_PTR compactMediaTimer = 4;
-constexpr UINT_PTR clipboardRetryTimer = 5;
 constexpr UINT_PTR widgetsTimer = 6;
 constexpr UINT_PTR focusTimer = 7;
 constexpr UINT_PTR phoneShareTimer = 8;
@@ -55,6 +55,7 @@ constexpr UINT_PTR meterTimer = 12;
 constexpr UINT_PTR desktopClockTimer = 13;
 constexpr UINT_PTR glassTimer = 14;
 constexpr UINT_PTR gameStripTimer = 15;
+constexpr UINT_PTR renderRetryTimer = 16;
 constexpr int desktopClockWidth = 520;
 constexpr int desktopClockHeight = 112;
 constexpr UINT phoneShareLifetime = 5 * 60 * 1000;
@@ -72,7 +73,7 @@ constexpr UINT redrawDesktopMessage = WM_APP + 5;
 constexpr int expandedWidth = 460;
 constexpr int expandedHeight = 174;
 constexpr int phoneWidth = 180;
-constexpr int phoneHeight = 262;
+constexpr int phoneHeight = 322;
 constexpr int lyricsWidth = 226;
 constexpr int lyricsHeight = 216;
 constexpr int cameraWidth = 208;
@@ -150,10 +151,11 @@ constexpr D2D1_RECT_F clipboardCard(size_t slot) {
 }
 constexpr auto clearShelf = D2D1_RECT_F{405, 41, 430, 65};
 constexpr auto sendPhone = D2D1_RECT_F{203, 41, 331, 65};
-constexpr auto finishPhone = D2D1_RECT_F{454, 226, 629, 251};
+constexpr auto finishPhone = D2D1_RECT_F{454, 284, 629, 309};
 constexpr auto closePhone = D2D1_RECT_F{608, 8, 632, 30};
 constexpr auto lyricsButton = D2D1_RECT_F{367, 7, 432, 32};
 constexpr auto closeLyrics = D2D1_RECT_F{652, 10, 676, 33};
+constexpr auto retryLyrics = D2D1_RECT_F{456, 139, 572, 164};
 constexpr auto olderFiles = D2D1_RECT_F{346, 41, 371, 65};
 constexpr auto newerFiles = D2D1_RECT_F{375, 41, 400, 65};
 constexpr size_t shelfSlots = 5;
@@ -177,10 +179,12 @@ bool contains(D2D1_RECT_F area, float x, float y) {
     return x >= area.left && x < area.right && y >= area.top && y < area.bottom;
 }
 
-void report(const wchar_t* operation, DWORD code, bool dialog = false) {
+void report(const wchar_t* operation, DWORD code, bool dialog = false,
+            diagnostics::Event event = diagnostics::Event::WindowOperation) {
     wchar_t message[256]{};
     std::swprintf(message, 256, L"%ls (code %lu / 0x%08lX%ls)\n",
                   operation, code, code, code ? L"" : L", no error code provided");
+    diagnostics::log(event, (code & 0x80000000u) ? diagnostics::Domain::HResult : diagnostics::Domain::Win32, code);
     OutputDebugStringW(message);
     if (dialog) MessageBoxW(nullptr, message, L"NotchDock", MB_OK | MB_ICONERROR);
 }
@@ -216,6 +220,7 @@ public:
     Surface& operator=(const Surface&) = delete;
     ~Surface() { reset(); }
     DWORD errorCode() const { return drawError; }
+    void discardRenderResources() { reset(); }
 
     bool refreshGlass(unsigned dpi) {
         if (!liveGlass.update(glassBounds, dpi)) return false;
@@ -452,7 +457,6 @@ private:
         if (UpdateLayeredWindow(window, nullptr, &position, &size, dc,
                                 &source, 0, &blend, ULW_ALPHA)) return true;
         drawError = GetLastError();
-        report(L"UpdateLayeredWindow failed", drawError);
         return false;
     }
 
@@ -1135,24 +1139,29 @@ private:
         for (size_t slot = 0; slot < clipboardSlots; ++slot) {
             const auto index = history.index(filter, first + slot);
             if (!index) break;
-            const auto& entry = history.entries()[*index];
+            const auto& item = history.entries()[*index];
+            const auto& entry = *item;
             const auto box = clipboardCard(slot);
             brush->SetColor(D2D1::ColorF(palette::raised));
             target->FillRoundedRectangle(D2D1::RoundedRect(box, 10, 10), brush.Get());
             const auto kind = entry.kind == ClipKind::Link ? L"Link" :
                 entry.kind == ClipKind::Image ? L"Bild" : entry.kind == ClipKind::Files ? L"Dateien" : L"Text";
             if (!entry.preview.empty()) {
-                ComPtr<ID2D1Bitmap> preview;
-                const auto props = D2D1::BitmapProperties(
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-                if (SUCCEEDED(target->CreateBitmap(D2D1::SizeU(entry.width, entry.height), entry.preview.data(),
-                    entry.width * 4, props, preview.GetAddressOf()))) {
+                auto& cached = clipboardBitmaps[slot];
+                if (cached.source.lock() != item || !cached.bitmap) {
+                    cached.bitmap.Reset();
+                    const auto props = D2D1::BitmapProperties(
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+                    if (SUCCEEDED(target->CreateBitmap(D2D1::SizeU(entry.width, entry.height), entry.preview.data(),
+                        entry.width * 4, props, cached.bitmap.GetAddressOf()))) cached.source = item;
+                }
+                if (cached.bitmap) {
                     const float zoom = std::min(116.0f / entry.width, 55.0f / entry.height);
                     const float w = entry.width * zoom;
                     const float h = entry.height * zoom;
                     const float x = centerX(box) - w / 2;
                     const float y = 104 - h / 2;
-                    target->DrawBitmap(preview.Get(), D2D1::RectF(x, y, x + w, y + h));
+                    target->DrawBitmap(cached.bitmap.Get(), D2D1::RectF(x, y, x + w, y + h));
                 }
             } else {
                 text(kind, detailFormat.Get(), D2D1::RectF(box.left + 9, 79, box.right - 9, 96),
@@ -1254,12 +1263,11 @@ private:
                 }
             }
             target->SetAntialiasMode(previous);
-            const auto fileCount = share.count();
-            const auto count = std::to_wstring(fileCount) + (fileCount == 1 ? L" Datei" : L" Dateien");
-            text(L"Mit der Handykamera scannen.", detailFormat.Get(),
-                 {454, 190, 630, 207}, palette::foreground);
-            text(count + L" \u00B7 Gleiches Netzwerk", detailFormat.Get(),
-                 {454, 207, 630, 224}, palette::secondary);
+            text(share.status(), detailFormat.Get(), {454, 190, 630, 221}, palette::foreground);
+            text(L"Lokales Netz \u00B7 HTTP ohne Verschl\u00FCsselung", detailFormat.Get(),
+                 {454, 222, 630, 250}, palette::secondary);
+            text(L"Downloads\\NotchDock\nOrdner ggf. synchronisiert", detailFormat.Get(),
+                 {454, 251, 630, 282}, palette::secondary);
         } else {
             text(share.error().empty() ? L"Die Freigabe ist beendet." : std::wstring_view(share.error()),
                  detailFormat.Get(), {454, 71, 630, 133}, palette::secondary);
@@ -1276,17 +1284,19 @@ private:
         target->DrawRoundedRectangle(panel, brush.Get());
         text(L"Songtext", titleFormat.Get(), {456, 12, 630, 34}, palette::foreground);
         label(closeLyrics, L"\u00D7", true);
-        text(L"LRCLIB", detailFormat.Get(), {456, 194, 674, 209}, palette::muted);
+        text(L"Songtexte per HTTPS von LRCLIB", detailFormat.Get(), {456, 194, 674, 209}, palette::muted);
         const auto position = media.progress();
         const auto& lines = lyrics.lines();
         if (lyrics.status() != Lyrics::Status::Ready || !position || lines.empty()) {
             const auto status = lyrics.status();
             const auto message = status == Lyrics::Status::Loading ? L"Songtext wird gesucht \u2026" :
+                status == Lyrics::Status::Retrying ? L"Verbindung unterbrochen. Neuer Versuch folgt." :
                 status == Lyrics::Status::Missing ? L"Kein synchronisierter Songtext gefunden." :
                 status == Lyrics::Status::Unavailable ? L"Lyrics-Dienst gerade nicht erreichbar." :
                 status == Lyrics::Status::Ready ? L"Der Player liefert keine Abspielposition." :
                 L"Keine Titeldaten verf\u00FCgbar.";
             text(message, lyricFormat.Get(), {456, 65, 672, 133}, palette::secondary);
+            if (status == Lyrics::Status::Unavailable) label(retryLyrics, L"Erneut versuchen", true);
             return;
         }
         const double seconds = scrub.value_or(*position) * media.durationSeconds();
@@ -1600,6 +1610,7 @@ private:
         cameraBitmap.Reset();
         cameraImage.reset();
         for (auto& icon : launcherIcons) icon.bitmap.Reset();
+        for (auto& item : clipboardBitmaps) item = {};
         brush.Reset();
         target.Reset();
         bitmap.Reset();
@@ -1626,6 +1637,11 @@ private:
     ComPtr<IDWriteTextFormat> artistFormat;
     ComPtr<IDWriteTextFormat> lyricFormat;
     ComPtr<IDWriteTextFormat> detailFormat;
+    struct ClipboardBitmap {
+        std::weak_ptr<const ClipboardHistory::Entry> source;
+        ComPtr<ID2D1Bitmap> bitmap;
+    };
+    ClipboardBitmap clipboardBitmaps[clipboardSlots];
     ComPtr<ID2D1Bitmap> coverBitmap;
     ComPtr<ID2D1LinearGradientBrush> glassBrush;
     ComPtr<ID2D1BitmapBrush> liveGlassBrush;
@@ -1747,7 +1763,6 @@ public:
             if (IsWindow(window)) DestroyWindow(window);
             return fail(L"The window message loop failed.");
         }
-        if (renderFailed) report(L"Overlay rendering stopped", surface.errorCode(), true);
         return static_cast<int>(message.wParam);
     }
 
@@ -1787,7 +1802,8 @@ private:
         const LONG extra = std::lround(pixels(railWidth) * progress);
         const LONG centered = anchor.left + (anchor.right - anchor.left - size.cx - extra) / 2;
         const LONG left = std::clamp(centered, anchor.left, std::max(anchor.left, anchor.right - size.cx));
-        const auto& appearance = settings.appearance();
+        auto appearance = settings.appearance();
+        if (solidRenderFallback) appearance.surface = Appearance::Surface::Solid;
         const POINT position{left, anchor.top + (appearance.shape == Appearance::Shape::Island ? pixels(8) : 0)};
         return surface.draw(hwnd, position, size,
                             {pixels(targetWidth), pixels(targetHeight)},
@@ -1832,7 +1848,7 @@ private:
     }
 
     void syncGlassTimer() {
-        if (settings.appearance().surface == Appearance::Surface::Glass) {
+        if (!solidRenderFallback && settings.appearance().surface == Appearance::Surface::Glass) {
             if (!glassTimerRunning && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
                 glassTimerRunning = SetTimer(hwnd, glassTimer, 33, nullptr) != 0;
                 if (!glassTimerRunning) SetWindowDisplayAffinity(hwnd, WDA_NONE);
@@ -2065,9 +2081,20 @@ private:
     }
 
     void redraw() {
-        if (layoutPending || render()) return;
-        renderFailed = true;
-        DestroyWindow(hwnd);
+        if (layoutPending || retryRender || closing) return;
+        if (render()) {
+            renderFailures = 0;
+            return;
+        }
+        if (renderFailures == 0) report(L"Notch rendering will retry", surface.errorCode(), false, diagnostics::Event::RenderRetry);
+        renderFailures = std::min(renderFailures + 1, 6u);
+        if (renderFailures >= 2 && !solidRenderFallback) {
+            solidRenderFallback = true;
+            syncGlassTimer();
+        }
+        surface.discardRenderResources();
+        // Keep the last composed frame visible while the render target is rebuilt.
+        retryRender = SetTimer(hwnd, renderRetryTimer, 50u << renderFailures, nullptr) != 0;
     }
 
     void queueLayout() {
@@ -2078,6 +2105,7 @@ private:
     }
 
     void refreshLayout() {
+        solidRenderFallback = false;
         // Keep painting deferred while SetWindowPos can deliver WM_DPICHANGED.
         const RECT target = primaryMonitor();
         if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != primaryDisplay()) {
@@ -2094,6 +2122,7 @@ private:
             anchor = target;
         }
         layoutPending = false;
+        syncGlassTimer();
         redraw();
     }
 
@@ -2329,7 +2358,8 @@ private:
         if (message == WM_LBUTTONDOWN) {
             const bool lyricsHit = mediaExpanded &&
                 ((media.available() && contains(lyricsButton, point.x, point.y)) ||
-                 (lyricsOpen && contains(closeLyrics, point.x, point.y)));
+                 (lyricsOpen && (contains(closeLyrics, point.x, point.y) ||
+                    (lyrics.status() == Lyrics::Status::Unavailable && contains(retryLyrics, point.x, point.y)))));
             if (!fullyOpen() || incoming ||
                 (!shelfOpen && !clipboardOpen && !widgetsOpen && !controlsOpen && !launcherOpen && !callOpen &&
                  !contains(shelfTab, point.x, point.y) &&
@@ -2356,7 +2386,10 @@ private:
             settings.open(appInstance, hwnd, appearanceMessage);
             return true;
         }
-        if (mediaExpanded && ((media.available() && clicked(lyricsButton)) ||
+        if (mediaExpanded && lyricsOpen && lyrics.status() == Lyrics::Status::Unavailable && clicked(retryLyrics)) {
+            lyrics.allowRetry();
+            lookupLyrics();
+        } else if (mediaExpanded && ((media.available() && clicked(lyricsButton)) ||
                               (lyricsOpen && clicked(closeLyrics)))) {
             lyricsOpen = !lyricsOpen;
             if (lyricsOpen) lookupLyrics();
@@ -2477,7 +2510,7 @@ private:
             return;
         }
         if (const auto action = std::exchange(pendingCapture, std::nullopt)) {
-            if (!Launcher::capture(*action)) report(L"Capture shortcut was not sent", GetLastError());
+            if (!Launcher::capture(*action)) report(L"Capture shortcut was not sent", GetLastError(), false, diagnostics::Event::LauncherCommand);
         }
     }
 
@@ -2519,7 +2552,7 @@ private:
                 if (manual) toggleByKey();
                 else animateTo(0.0);
             } else {
-                report(L"Launcher shortcut could not be started", GetLastError());
+                report(L"Launcher shortcut could not be started", GetLastError(), false, diagnostics::Event::LauncherCommand);
             }
             return true;
         }
@@ -2588,22 +2621,6 @@ private:
             }
             return;
         }
-    }
-
-    void readClipboard() {
-        KillTimer(hwnd, clipboardRetryTimer);
-        const auto before = GetClipboardOwner();
-        if (!clipboard.capture(hwnd)) {
-            if (clipboardRetries > 0) {
-                --clipboardRetries;
-                SetTimer(hwnd, clipboardRetryTimer, 60, nullptr);
-            }
-            return;
-        }
-        if (before == hwnd) return;
-        firstClip = 0;
-        clipStatus = {};
-        if (fullyOpen() && clipboardOpen && !incoming) redraw();
     }
 
     bool beginShelfDrag(D2D1_POINT_2F point) {
@@ -2777,6 +2794,9 @@ private:
 
     LRESULT handle(UINT message, WPARAM wp, LPARAM lp) {
         switch (message) {
+        case WM_NCHITTEST:
+            if (renderFailures) return HTTRANSPARENT;
+            break;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_MOUSEMOVE: {
@@ -2855,7 +2875,7 @@ private:
             if (settings.matchesShortcut(0, wp)) toggleByKey();
             if (settings.matchesShortcut(1, wp)) {
                 const auto changed = call.toggleMute();
-                if (!changed) OutputDebugStringW(L"IslandOverlay: no microphone could be muted or unmuted.\n");
+                if (!changed) diagnostics::log(diagnostics::Event::MicMute, diagnostics::Domain::Internal, 1);
                 if (fullyOpen() && callActive) redraw();
             }
             return 0;
@@ -2866,6 +2886,12 @@ private:
             }
             break;
         case WM_TIMER:
+            if (wp == renderRetryTimer) {
+                KillTimer(hwnd, renderRetryTimer);
+                retryRender = false;
+                redraw();
+                return 0;
+            }
             if (wp == gameStripTimer && gameStripRunning) gameStrip.update(appInstance, hwnd);
             if (wp == glassTimer && glassTimerRunning && IsWindowVisible(hwnd) && surface.refreshGlass(dpi)) redraw();
             if (wp == desktopClockTimer) refreshDesktopClock();
@@ -2894,7 +2920,6 @@ private:
                 }
                 scheduleFocus();
             }
-            if (wp == clipboardRetryTimer) readClipboard();
             if (wp == dropHoverTimer) {
                 KillTimer(hwnd, dropHoverTimer);
                 if (incoming && goal == 0.0) animateTo(1.0);
@@ -2921,6 +2946,7 @@ private:
             if (fullyOpen() && callActive && cameraOpen) redraw();
             return 0;
         case appearanceMessage:
+            solidRenderFallback = false;
             dock.setAppearance(settings.appearance());
             syncGameStrip();
             windowSwitcher.configure(appInstance, settings.appearance().switcherStyle);
@@ -2928,16 +2954,25 @@ private:
             syncDesktopClock();
             redraw();
             return 0;
-        case PhoneShare::receivedMessage:
+        case PhoneShare::receivedMessage: {
+            const auto previousCount = shelf.entries().size();
             phoneShare.addReceived(shelf);
-            if (shelfOpen && !shelf.entries().empty()) {
-                firstFile = shelf.entries().size() > shelfSlots ? shelf.entries().size() - shelfSlots : 0;
+            if (shelfOpen) {
+                if (shelf.entries().size() != previousCount && shelf.entries().size() > shelfSlots)
+                    firstFile = shelf.entries().size() - shelfSlots;
                 redraw();
             }
             return 0;
+        }
         case WM_CLIPBOARDUPDATE:
-            clipboardRetries = 3;
-            readClipboard();
+            clipboard.capture(hwnd);
+            return 0;
+        case ClipboardHistory::changed:
+            if (clipboard.receive()) {
+                firstClip = 0;
+                clipStatus = {};
+                if (fullyOpen() && clipboardOpen && !incoming) redraw();
+            }
             return 0;
         case volumeMessage:
             if (audioOpen) {
@@ -2946,6 +2981,7 @@ private:
             }
             return 0;
         case controlsMessage:
+            controls.receiveBrightness();
             if (controlsActive && fullyOpen()) redraw();
             return 0;
         case WM_POWERBROADCAST:
@@ -2982,27 +3018,30 @@ private:
             refreshLayout();
             return 0;
         case WM_DESTROY:
+            closing = true;
+            KillTimer(hwnd, renderRetryTimer);
+            dock.close();
+            recorder.stop();
+            lyrics.cancel();
             windowSwitcher.configure(nullptr, WindowSwitcher::Style::Standard);
             KillTimer(hwnd, gameStripTimer);
-            gameStrip.close();
             KillTimer(hwnd, glassTimer);
             settings.close();
             closeDesktopClock();
             KillTimer(hwnd, meterTimer);
             call.close();
-            recorder.shutdown();
             KillTimer(hwnd, captureTimer);
-            lyrics.stop();
             KillTimer(hwnd, brightnessTimer);
             widgetDrag.reset();
             KillTimer(hwnd, widgetDragTimer);
             for (auto& card : desktopCards) if (card.window) DestroyWindow(card.window);
             if (foregroundHook) UnhookWinEvent(foregroundHook);
             if (foregroundTarget == hwnd) foregroundTarget = nullptr;
-            endPhoneShare();
+            KillTimer(hwnd, phoneShareTimer);
+            phoneShare.stop();
             KillTimer(hwnd, dropHoverTimer);
             KillTimer(hwnd, compactMediaTimer);
-            KillTimer(hwnd, clipboardRetryTimer);
+            clipboard.cancel();
             KillTimer(hwnd, widgetsTimer);
             KillTimer(hwnd, focusTimer);
             if (clipboardListening) RemoveClipboardFormatListener(hwnd);
@@ -3013,7 +3052,7 @@ private:
             stopProgressTimer();
             KillTimer(hwnd, animationTimer);
             settings.unregisterShortcuts();
-            PostQuitMessage(renderFailed ? 1 : 0);
+            PostQuitMessage(0);
             return 0;
         default:
             break;
@@ -3067,7 +3106,6 @@ private:
     bool widgetTimerRunning{};
     ClipKind clipFilter{ClipKind::All};
     size_t firstClip{};
-    int clipboardRetries{};
     std::wstring_view clipStatus;
     bool clipboardListening{};
     bool clipboardOpen{};
@@ -3088,7 +3126,8 @@ private:
     bool tracking{};
     bool manual{};
     bool layoutPending{};
-    bool renderFailed{};
+    bool closing{}, retryRender{}, solidRenderFallback{};
+    unsigned renderFailures{};
     bool progressRunning{};
     bool compactMediaRunning{};
     bool glassTimerRunning{};

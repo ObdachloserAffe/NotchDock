@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 
 #include "phone_share.h"
+#include "diagnostics.h"
 
 #include <algorithm>
 #include <charconv>
@@ -11,6 +12,7 @@
 #include <thread>
 #include <filesystem>
 #include <mutex>
+#include <atomic>
 #include <shlobj.h>
 #include <utility>
 
@@ -134,6 +136,7 @@ std::wstring uploadName(std::string_view encoded) {
 }
 
 std::wstring receiveDirectory() {
+    // Honor Windows' configured Downloads folder, including redirected or synced locations.
     PWSTR downloads{};
     if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &downloads))) return {};
     auto folder = std::filesystem::path(downloads) / L"NotchDock";
@@ -147,6 +150,18 @@ std::wstring receiveDirectory() {
 constexpr uint64_t uploadLimit = 256ull * 1024 * 1024;
 constexpr uint64_t sessionLimit = 1024ull * 1024 * 1024;
 constexpr size_t sessionFileLimit = 100;
+constexpr unsigned maxPairAttempts = 5;
+using Clock = std::chrono::steady_clock;
+
+std::string pairingCode() {
+    // Reject the short remainder to give every six-digit code the same probability.
+    uint32_t value{};
+    do {
+        if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&value), sizeof(value),
+                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return {};
+    } while (value >= 4294000000u);
+    return std::to_string(1000000u + value % 1000000u).substr(1);
+}
 
 std::string token() {
     std::array<unsigned char, 12> bytes{};
@@ -174,34 +189,46 @@ struct PhoneShare::State {
     HANDLE ready{};
     HANDLE closing{};
     Address address;
-    std::string path;
+    std::string path, authority, pin, browserToken;
+    std::wstring shownPin;
+    Clock::time_point expires{};
+    uint32_t pairedAddress{};
+    unsigned pairAttempts{};
+    std::atomic_bool paired{};
+    std::atomic_bool pairingLocked{};
+    std::atomic_bool markingFailed{};
     std::vector<File> files;
     HWND owner{};
     std::wstring receiveFolder;
     std::mutex receivedLock;
+    std::mutex connectionLock;
+    SOCKET connection{INVALID_SOCKET};
+    std::atomic_bool finished{};
     std::vector<std::wstring> received;
     uint64_t receivedBytes{};
     size_t receivedFiles{};
     std::jthread worker;
 
-    void stopWorker() {
-        if (worker.joinable()) {
-            worker.request_stop();
-            SetEvent(closing);
-            worker.join();
-        }
+    void requestStop() {
+        if (!worker.joinable()) return;
+        worker.request_stop();
+        SetEvent(closing);
+        const std::lock_guard lock(connectionLock);
+        if (connection != INVALID_SOCKET) shutdown(connection, SD_BOTH);
     }
 
     ~State() {
-        stopWorker();
+        requestStop();
+        if (worker.joinable()) worker.join();
         if (listener != INVALID_SOCKET) closesocket(listener);
         if (ready) WSACloseEvent(ready);
         if (closing) CloseHandle(closing);
         if (winsock) WSACleanup();
     }
 
-    void addFiles(const FileShelf& shelf) {
-        for (const auto& entry : shelf.entries()) {
+    void addFiles(const std::vector<FileShelf::Entry>& snapshot, std::stop_token stop) {
+        for (const auto& entry : snapshot) {
+            if (stop.stop_requested()) break;
             const HANDLE file = CreateFileW(entry.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                 nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
             if (file == INVALID_HANDLE_VALUE) continue;
@@ -216,7 +243,7 @@ struct PhoneShare::State {
     }
 
     bool sendAll(SOCKET socket, std::string_view bytes, std::stop_token stop) const {
-        while (!bytes.empty() && !stop.stop_requested()) {
+        while (!bytes.empty() && !stop.stop_requested() && Clock::now() < expires) {
             const int sent = send(socket, bytes.data(), static_cast<int>(std::min<size_t>(bytes.size(), 65536)), 0);
             if (sent <= 0) return false;
             bytes.remove_prefix(static_cast<size_t>(sent));
@@ -231,6 +258,11 @@ struct PhoneShare::State {
             "\r\nX-Content-Type-Options: nosniff\r\n";
     }
 
+    void reply(SOCKET socket, std::string_view status, std::string_view message, std::stop_token stop) {
+        sendAll(socket, headers(status, "text/plain; charset=utf-8", message.size()) + "\r\n" +
+                std::string(message), stop);
+    }
+
     void download(SOCKET socket, File& file, std::stop_token stop) {
         const auto header = headers("200 OK", "application/octet-stream", file.size) +
             "Content-Disposition: attachment; filename=\"download\"; filename*=UTF-8''" +
@@ -238,7 +270,7 @@ struct PhoneShare::State {
         if (!SetFilePointerEx(file.handle.get(), {}, nullptr, FILE_BEGIN) || !sendAll(socket, header, stop)) return;
         std::array<char, 65536> buffer{};
         uint64_t remaining = file.size;
-        while (remaining && !stop.stop_requested()) {
+        while (remaining && !stop.stop_requested() && Clock::now() < expires) {
             DWORD read{};
             const auto limit = static_cast<DWORD>(std::min<uint64_t>(remaining, buffer.size()));
             if (!ReadFile(file.handle.get(), buffer.data(), limit, &read, nullptr) || !read ||
@@ -249,7 +281,14 @@ struct PhoneShare::State {
 
     void upload(SOCKET socket, std::string_view headersOnly, std::string_view body, std::stop_token stop) {
         const auto reply = [&](std::string_view status) {
-            sendAll(socket, headers(status, "text/plain", 0) + "\r\n", stop);
+            std::string_view message = "Ungueltiger oder abgebrochener Upload.";
+            if (status.starts_with("413")) message = "Upload-Limit erreicht (256 MB pro Datei, 1 GB und 100 Dateien pro Sitzung).";
+            if (status.starts_with("503")) message = "Der Empfangsordner ist nicht verfuegbar.";
+            if (status.starts_with("507")) message = "Datei konnte nicht gespeichert werden.";
+            if (status.starts_with("422")) message = "Herkunftsschutz nicht verfuegbar. Datei verworfen.";
+            if (status.starts_with("500")) message = "Interner Fehler beim Speichern.";
+            if (status.starts_with("201")) message = "Datei gespeichert und mit Herkunftsschutz markiert.";
+            this->reply(socket, status, message, stop);
         };
         uint64_t size{};
         bool haveSize{};
@@ -289,10 +328,17 @@ struct PhoneShare::State {
         const auto file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (file == INVALID_HANDLE_VALUE) return reply("507 Insufficient Storage");
+        struct PendingFile {
+            const std::filesystem::path& path;
+            bool published{};
+            ~PendingFile() { if (!published) DeleteFileW(path.c_str()); }
+        } pending{temp};
+        std::unique_ptr<void, decltype(&CloseHandle)> fileHandle(file, CloseHandle);
         std::array<char, 65536> buffer{};
         uint64_t remaining = size;
         bool success = true;
-        while (!stop.stop_requested()) {
+        const auto deadline = std::min(expires, Clock::now() + std::chrono::minutes(2));
+        while (!stop.stop_requested() && Clock::now() < deadline) {
             if (!body.empty()) {
                 DWORD written{};
                 const auto length = static_cast<DWORD>(body.size());
@@ -307,27 +353,41 @@ struct PhoneShare::State {
             if (read <= 0) break;
             body = {buffer.data(), static_cast<size_t>(read)};
         }
-        CloseHandle(file);
-        if (!success || remaining || stop.stop_requested()) {
-            DeleteFileW(temp.c_str());
+        fileHandle.reset();
+        if (!success || remaining || stop.stop_requested() || Clock::now() >= deadline) {
             return reply(success ? "400 Bad Request" : "507 Insufficient Storage");
         }
 
+        // Fail closed when the destination cannot preserve Windows' origin marker.
         const auto zone = temp.native() + L":Zone.Identifier";
         const auto marker = CreateFileW(zone.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool marked = false;
+        DWORD markingError = marker == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
         if (marker != INVALID_HANDLE_VALUE) {
             constexpr char contents[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
             DWORD written{};
-            WriteFile(marker, contents, sizeof(contents) - 1, &written, nullptr);
+            marked = WriteFile(marker, contents, sizeof(contents) - 1, &written, nullptr) &&
+                     written == sizeof(contents) - 1 && FlushFileBuffers(marker);
+            if (!marked) markingError = GetLastError();
             CloseHandle(marker);
+        }
+        if (!marked) {
+            diagnostics::log(diagnostics::Event::TransferMarker, diagnostics::Domain::Win32,
+                             markingError ? markingError : ERROR_WRITE_FAULT);
+            markingFailed = true;
+            PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+            return reply("422 Unprocessable Content");
+        }
+        if (stop.stop_requested() || Clock::now() >= expires) {
+            return;
         }
         if (!MoveFileExW(temp.c_str(), destination.c_str(), 0)) {
             destination = directory / (prefix + L"-" + name);
             if (!MoveFileExW(temp.c_str(), destination.c_str(), 0)) {
-                DeleteFileW(temp.c_str());
                 return reply("507 Insufficient Storage");
             }
         }
+        pending.published = true;
         {
             const std::scoped_lock lock(receivedLock);
             received.push_back(destination.native());
@@ -338,13 +398,13 @@ struct PhoneShare::State {
         reply("201 Created");
     }
 
-    void request(SOCKET socket, std::stop_token stop) {
+    void request(SOCKET socket, uint32_t peer, std::stop_token stop) {
         constexpr DWORD timeout = 1200;
         setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
         setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
         std::array<char, 8192> buffer{};
         size_t used{};
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        const auto deadline = std::min(expires, Clock::now() + std::chrono::seconds(3));
         std::string_view header;
         while (used < buffer.size() && !stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
             const int read = recv(socket, buffer.data() + used, static_cast<int>(buffer.size() - used), 0);
@@ -360,13 +420,79 @@ struct PhoneShare::State {
         if (!post && !header.starts_with("GET ")) return;
         const size_t start = post ? 5 : 4;
         const size_t end = header.find(' ', start);
-        if (end == std::string_view::npos || end > lineEnd) return;
+        if (end == std::string_view::npos || end >= lineEnd ||
+            header.substr(end + 1, lineEnd - end - 1) != "HTTP/1.1")
+            return reply(socket, "400 Bad Request", "Ungueltige HTTP-Anfrage.", stop);
         const auto url = header.substr(start, end - start);
+        if (Clock::now() >= expires) return;
+        if (url != path && !url.starts_with(path + "/"))
+            return reply(socket, "404 Not Found", "Freigabe nicht gefunden.", stop);
+        if (lineEnd == headerEnd) return reply(socket, "400 Bad Request", "HTTP-Header fehlen.", stop);
+        const auto fields = header.substr(lineEnd + 2, headerEnd - lineEnd - 2);
+        std::string_view host, origin, cookie, suppliedPin;
+        auto lines = fields;
+        while (!lines.empty()) {
+            const auto endOfLine = lines.find("\r\n");
+            const auto line = lines.substr(0, endOfLine);
+            const auto colon = line.find(':');
+            if (colon == std::string_view::npos) return reply(socket, "400 Bad Request", "Ungueltige Header.", stop);
+            auto field = std::string(line.substr(0, colon));
+            for (auto& ch : field) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+            auto value = line.substr(colon + 1);
+            const auto first = value.find_first_not_of(" \t");
+            value.remove_prefix(first == std::string_view::npos ? value.size() : first);
+            auto* output = field == "host" ? &host : field == "origin" ? &origin :
+                           field == "cookie" ? &cookie : field == "x-notchdock-code" ? &suppliedPin : nullptr;
+            if (output) {
+                if (!output->empty() || value.empty())
+                    return reply(socket, "400 Bad Request", "Ungueltige Header.", stop);
+                *output = value;
+            }
+            if (endOfLine == std::string_view::npos) break;
+            lines.remove_prefix(endOfLine + 2);
+        }
+        if (host != authority || (post && origin != "http://" + authority))
+            return reply(socket, "403 Forbidden", "Anfrage stammt nicht von dieser Freigabeseite.", stop);
+
+        if (post && url == path + "/pair") {
+            if (paired) return reply(socket, "409 Conflict", "Freigabe ist bereits gekoppelt.", stop);
+            if (pairAttempts >= maxPairAttempts)
+                return reply(socket, "429 Too Many Requests", "Kopplung gesperrt. Am PC eine neue Freigabe starten.", stop);
+            ++pairAttempts;
+            if (suppliedPin != pin) {
+                pairingLocked = pairAttempts == maxPairAttempts;
+                if (pairingLocked) {
+                    PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+                    return reply(socket, "429 Too Many Requests", "Kopplung gesperrt. Am PC eine neue Freigabe starten.", stop);
+                }
+                return reply(socket, "403 Forbidden", "Kopplungscode stimmt nicht.", stop);
+            }
+            pairedAddress = peer;
+            paired = true;
+            PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+            sendAll(socket, headers("204 No Content", "text/plain", 0) +
+                "Set-Cookie: nd_session=" + browserToken + "; Path=" + path +
+                "; HttpOnly; SameSite=Strict; Max-Age=300\r\n\r\n", stop);
+            return;
+        }
+
+        bool authorized = false;
+        if (paired && pairedAddress == peer) {
+            const auto expected = "nd_session=" + browserToken;
+            while (!cookie.empty()) {
+                const auto separator = cookie.find(';');
+                auto item = cookie.substr(0, separator);
+                while (!item.empty() && item.front() == ' ') item.remove_prefix(1);
+                if (item == expected) { authorized = true; break; }
+                if (separator == std::string_view::npos) break;
+                cookie.remove_prefix(separator + 1);
+            }
+        }
         if (post) {
+            if (!authorized) return reply(socket, "403 Forbidden", "Zuerst den Browser koppeln.", stop);
             if (url == path + "/upload")
-                upload(socket, header.substr(lineEnd + 2, headerEnd - lineEnd),
-                       header.substr(headerEnd + 4), stop);
-            else sendAll(socket, headers("404 Not Found", "text/plain", 0) + "\r\n", stop);
+                upload(socket, fields, header.substr(headerEnd + 4), stop);
+            else reply(socket, "404 Not Found", "Ziel nicht gefunden.", stop);
             return;
         }
         if (url == path || url == path + "/") {
@@ -376,31 +502,53 @@ struct PhoneShare::State {
                 "<title>NotchDock</title><style>body{background:#111;color:#fff;"
                 "font:16px system-ui;margin:24px}a{display:block;background:#222;color:#fff;"
                 "padding:14px;margin:8px 0;border-radius:10px;overflow-wrap:anywhere}</style>"
-                "<h1>Handy-Transfer</h1><h2>An PC senden</h2>"
-                "<form><input type=file multiple required> <button>Senden</button></form>"
-                "<p role=status aria-live=polite></p><h2>Vom PC herunterladen</h2>";
-            if (files.empty()) body += "<p>Keine Dateien vom PC freigegeben.</p>";
-            for (size_t i = 0; i < files.size(); ++i) {
-                body += "<a download href=\"" + path + "/" + std::to_string(i) + "\">" +
-                    escapeHtml(files[i].name) + "</a>";
+                "<h1>Handy-Transfer</h1><p>Nur im vertrauenswuerdigen lokalen Netz verwenden. "
+                "Die Verbindung ist unverschluesselt (HTTP).</p>";
+            if (!authorized) {
+                body += "<h2>Browser koppeln</h2><p>Gib den sechsstelligen Code aus NotchDock ein.</p>"
+                    "<form><input aria-label=Kopplungscode inputmode=numeric autocomplete=off "
+                    "pattern='[0-9]{6}' maxlength=6 required> <button>Koppeln</button></form>"
+                    "<p role=status aria-live=polite></p>"
+                    "<script nonce=\"" + nonce + "\">"
+                    "const form=document.querySelector('form'),button=form.querySelector('button'),"
+                    "status=document.querySelector('[role=status]');"
+                    "form.onsubmit=async e=>{e.preventDefault();button.disabled=true;try{"
+                    "const res=await fetch('" + path + "/pair',{method:'POST',"
+                    "headers:{'X-NotchDock-Code':form.querySelector('input').value}});"
+                    "if(res.ok)location.reload();else status.textContent=await res.text();"
+                    "}catch{status.textContent='PC nicht erreichbar.';}finally{button.disabled=false;}};</script>";
+            } else {
+                body += "<h2>An PC senden</h2>";
+                if (receiveFolder.empty()) body += "<p>Der Empfangsordner am PC ist nicht verfuegbar.</p>";
+                else body += "<p>Ziel am PC: " + escapeHtml(utf8(receiveFolder)) +
+                    ". Der Ordner kann synchronisiert werden. Dateien ohne Windows-Herkunftsmarkierung werden verworfen.</p>";
+                body += "<form><input type=file multiple required> <button>Senden</button></form>"
+                    "<p role=status aria-live=polite></p><h2>Vom PC herunterladen</h2>";
+                if (files.empty()) body += "<p>Keine Dateien vom PC freigegeben.</p>";
+                for (size_t i = 0; i < files.size(); ++i) {
+                    body += "<a download href=\"" + path + "/" + std::to_string(i) + "\">" +
+                        escapeHtml(files[i].name) + "</a>";
+                }
+                body += "<script nonce=\"" + nonce + "\">"
+                    "const form=document.querySelector('form'),input=form.querySelector('input'),"
+                    "button=form.querySelector('button'),status=document.querySelector('[role=status]');"
+                    "form.onsubmit=async e=>{e.preventDefault();button.disabled=input.disabled=true;"
+                    "let ok=0;const errors=[];for(const file of input.files){try{"
+                    "status.textContent='Sende '+file.name;"
+                    "const res=await fetch('" + path + "/upload',{method:'POST',body:file,"
+                    "headers:{'X-NotchDock-Filename':encodeURIComponent(file.name)}});"
+                    "if(res.ok)ok++;else errors.push(file.name+': '+await res.text());"
+                    "}catch{errors.push(file.name+': Verbindung abgebrochen.');}}"
+                    "status.textContent=ok+' gesendet. '+errors.join(' ');"
+                    "input.value='';button.disabled=input.disabled=false;};</script>";
             }
-            body += "<script nonce=\"" + nonce + "\">"
-                "const form=document.querySelector('form'),input=form.querySelector('input'),"
-                "button=form.querySelector('button'),status=document.querySelector('[role=status]');"
-                "form.onsubmit=async e=>{e.preventDefault();button.disabled=input.disabled=true;"
-                "let ok=0,failed=0;for(const file of input.files){try{"
-                "status.textContent='Sende '+file.name+' …';"
-                "const res=await fetch('" + path + "/upload',{method:'POST',body:file,"
-                "headers:{'X-NotchDock-Filename':encodeURIComponent(file.name)}});"
-                "if(res.ok)ok++;else failed++;}catch{failed++;}}"
-                "status.textContent=ok+' gesendet, '+failed+' fehlgeschlagen. Max. 256 MB pro Datei.';"
-                "input.value='';button.disabled=input.disabled=false;};</script>";
             sendAll(socket, headers("200 OK", "text/html; charset=utf-8", body.size()) +
                 "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
                 "frame-ancestors 'none'; form-action 'none'; connect-src 'self'; script-src 'nonce-" + nonce +
                 "'\r\n\r\n" + body, stop);
             return;
         }
+        if (!authorized) return reply(socket, "403 Forbidden", "Zuerst den Browser koppeln.", stop);
         if (url.starts_with(path) && url.size() > path.size() && url[path.size()] == '/') {
             const auto number = url.substr(path.size() + 1);
             size_t index{};
@@ -415,21 +563,35 @@ struct PhoneShare::State {
 
     void serve(std::stop_token stop) {
         const HANDLE events[]{closing, ready};
-        while (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+        while (!stop.stop_requested() && Clock::now() < expires) {
+            const auto wait = std::chrono::ceil<std::chrono::milliseconds>(expires - Clock::now()).count();
+            if (wait <= 0 || WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE,
+                    static_cast<DWORD>(wait)) != WAIT_OBJECT_0 + 1) return;
             WSANETWORKEVENTS network{};
             if (WSAEnumNetworkEvents(listener, ready, &network) == SOCKET_ERROR) return;
-            while (!stop.stop_requested()) {
+            while (!stop.stop_requested() && Clock::now() < expires) {
                 sockaddr_in peer{};
                 int length = sizeof(peer);
                 const SOCKET client = accept(listener, reinterpret_cast<sockaddr*>(&peer), &length);
                 if (client == INVALID_SOCKET) break;
+                {
+                    const std::lock_guard lock(connectionLock);
+                    connection = client;
+                }
                 const auto local = ntohl(address.endpoint.sin_addr.s_addr);
                 if ((ntohl(peer.sin_addr.s_addr) & address.mask) == (local & address.mask)) {
                     u_long blocking = 0;
-                    if (WSAEventSelect(client, nullptr, 0) == 0 &&
-                        ioctlsocket(client, FIONBIO, &blocking) == 0) request(client, stop);
+                    if (!stop.stop_requested() && WSAEventSelect(client, nullptr, 0) == 0 &&
+                        ioctlsocket(client, FIONBIO, &blocking) == 0) {
+                        try { request(client, peer.sin_addr.s_addr, stop); }
+                        catch (...) { diagnostics::log(diagnostics::Event::TransferRequest, diagnostics::Domain::Internal, 1); }
+                    }
                 }
-                closesocket(client);
+                {
+                    const std::lock_guard lock(connectionLock);
+                    connection = INVALID_SOCKET;
+                    closesocket(client);
+                }
             }
         }
     }
@@ -439,29 +601,43 @@ PhoneShare::PhoneShare() = default;
 PhoneShare::~PhoneShare() = default;
 void PhoneShare::stop() {
     if (!state) return;
-    state->stopWorker();
-    received.swap(state->received);
-    state.reset();
+    state->requestStop();
+    stopping.push_back(std::move(state));
 }
 
 void PhoneShare::addReceived(FileShelf& shelf) {
-    std::vector<std::wstring> paths;
-    paths.swap(received);
-    if (state) {
-        const std::scoped_lock lock(state->receivedLock);
-        paths.swap(state->received);
-    }
-    for (auto& path : paths) shelf.addPath(std::move(path));
+    const auto drain = [&](State& session) {
+        std::vector<std::wstring> paths;
+        {
+            const std::scoped_lock lock(session.receivedLock);
+            paths.swap(session.received);
+        }
+        for (auto& path : paths) shelf.addPath(std::move(path));
+    };
+    if (state) drain(*state);
+    std::erase_if(stopping, [&](const auto& session) {
+        const bool done = session->finished.load();
+        drain(*session);
+        return done;
+    });
 }
-size_t PhoneShare::count() const { return state ? state->files.size() : 0; }
+std::wstring PhoneShare::status() const {
+    if (!state) return {};
+    if (state->markingFailed) return L"Datei ohne Herkunftsschutz verworfen.";
+    if (state->paired) return L"Handy gekoppelt";
+    if (state->pairingLocked) return L"Kopplung gesperrt. Neu starten.";
+    return L"Kopplungscode " + state->shownPin;
+}
 
 bool PhoneShare::start(const FileShelf& shelf, HWND owner) {
     stop();
     failure.clear();
+    if (stopping.size() >= 2) {
+        failure = L"Vorherige Freigaben werden noch beendet.";
+        return false;
+    }
     auto pending = std::make_unique<State>();
-    pending->addFiles(shelf);
     pending->owner = owner;
-    pending->receiveFolder = receiveDirectory();
     WSADATA winsock{};
     pending->winsock = WSAStartup(MAKEWORD(2, 2), &winsock) == 0;
     pending->address = localAddress();
@@ -487,12 +663,26 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner) {
     char host[INET_ADDRSTRLEN]{};
     if (!InetNtopA(AF_INET, &endpoint.sin_addr, host, ARRAYSIZE(host))) return false;
     const auto secret = token();
-    if (secret.empty()) return false;
+    pending->browserToken = token();
+    pending->pin = pairingCode();
+    if (secret.empty() || pending->browserToken.empty() || pending->pin.empty()) return false;
+    pending->shownPin.assign(pending->pin.begin(), pending->pin.end());
+    pending->authority = std::string(host) + ":" + std::to_string(ntohs(endpoint.sin_port));
+    pending->expires = Clock::now() + std::chrono::minutes(5);
     pending->path = "/" + secret;
-    qr = encode("http://" + std::string(host) + ":" + std::to_string(ntohs(endpoint.sin_port)) + pending->path);
+    qr = encode("http://" + pending->authority + pending->path);
     try {
-        pending->worker = std::jthread([server = pending.get()](std::stop_token stop) {
-            server->serve(stop);
+        pending->worker = std::jthread([server = pending.get(), snapshot = shelf.entries()](std::stop_token stop) {
+            try {
+                if (!stop.stop_requested()) {
+                    server->receiveFolder = receiveDirectory();
+                    server->addFiles(snapshot, stop);
+                    server->serve(stop);
+                }
+            } catch (...) { diagnostics::log(diagnostics::Event::TransferWorker, diagnostics::Domain::Internal, 1); }
+            closesocket(std::exchange(server->listener, INVALID_SOCKET));
+            server->finished = true;
+            PostMessageW(server->owner, PhoneShare::receivedMessage, 0, 0);
         });
     } catch (...) {
         return false;

@@ -1,4 +1,5 @@
 #include "media.h"
+#include "diagnostics.h"
 #include <winrt/Windows.Foundation.Collections.h>
 
 #include <winrt/Windows.Foundation.h>
@@ -20,10 +21,9 @@ using namespace Windows::Storage::Streams;
 using Manager = GlobalSystemMediaTransportControlsSessionManager;
 using Session = GlobalSystemMediaTransportControlsSession;
 using Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
-using Properties = GlobalSystemMediaTransportControlsSessionMediaProperties;
 
-void mediaError() {
-    OutputDebugStringW(L"IslandOverlay: Windows media operation failed.\n");
+void mediaError(std::uint32_t code = E_FAIL) {
+    diagnostics::log(diagnostics::Event::MediaOperation, diagnostics::Domain::HResult, code);
 }
 }
 
@@ -93,7 +93,8 @@ struct Media::State {
                     });
                 self.selectSession();
             });
-        } catch (...) { mediaError(); }
+        } catch (const hresult_error& error) { mediaError(error.code()); }
+        catch (...) { mediaError(); }
     }
 
     void selectSession() {
@@ -180,7 +181,8 @@ struct Media::State {
                 self.thumbnail = properties.Thumbnail();
                 self.loadCover();
             });
-        } catch (...) { mediaError(); }
+        } catch (const hresult_error& error) { mediaError(error.code()); }
+        catch (...) { mediaError(); }
     }
 
     void loadCover() {
@@ -223,7 +225,8 @@ struct Media::State {
             target->post([id, result](State& self) {
                 if ((self.expanded || self.active) && id == self.coverId) self.artwork = result;
             });
-        } catch (...) { mediaError(); }
+        } catch (const hresult_error& error) { mediaError(error.code()); }
+        catch (...) { mediaError(); }
     }
 
     Session matchingPlayback(const std::wstring& appId, const std::wstring& executable) const {
@@ -280,7 +283,8 @@ struct Media::State {
             case Action::Seek: accepted = co_await source.TryChangePlaybackPositionAsync(target); break;
             }
             if (!accepted) mediaError();
-        } catch (...) { mediaError(); }
+        } catch (const hresult_error& error) { mediaError(error.code()); }
+        catch (...) { mediaError(); }
     }
 };
 
@@ -289,6 +293,7 @@ Media::~Media() { state->inbox->close(); }
 
 bool Media::canToggleForApp(const std::wstring& appId, const std::wstring& executable) const {
     try { return static_cast<bool>(state->matchingPlayback(appId, executable)); }
+    catch (const hresult_error& error) { mediaError(error.code()); return false; }
     catch (...) { mediaError(); return false; }
 }
 
@@ -298,7 +303,8 @@ bool Media::toggleForApp(const std::wstring& appId, const std::wstring& executab
             State::send(target, Action::Toggle, 0);
             return true;
         }
-    } catch (...) { mediaError(); }
+    } catch (const hresult_error& error) { mediaError(error.code()); }
+        catch (...) { mediaError(); }
     return false;
 }
 
@@ -317,7 +323,8 @@ void Media::receive() {
         tasks.swap(state->inbox->tasks);
     }
     for (const auto& task : tasks) {
-        try { task(*state); } catch (...) { mediaError(); }
+        try { task(*state); } catch (const hresult_error& error) { mediaError(error.code()); }
+        catch (...) { mediaError(); }
     }
 }
 

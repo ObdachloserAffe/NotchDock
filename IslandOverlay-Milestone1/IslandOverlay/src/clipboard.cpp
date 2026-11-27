@@ -1,10 +1,16 @@
 #include "clipboard.h"
+#include "diagnostics.h"
 
 #include <shellapi.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstring>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <utility>
 #include <string_view>
 
 namespace {
@@ -135,13 +141,25 @@ void describeImage(ClipboardHistory::Entry& entry, UINT png) {
 }
 }
 
-bool ClipboardHistory::capture(HWND window) {
+namespace {
+using Entry = ClipboardHistory::Entry;
+using Kind = ClipboardHistory::Kind;
+
+struct Snapshot {
+    std::optional<Entry> entry;
+    DWORD clipboardError{};
+};
+
+Snapshot readClipboard(HWND window, DWORD& sequence) {
     OpenedClipboard clipboard(window);
-    if (!clipboard.open) return false;
+    if (!clipboard.open) {
+        const auto error = GetLastError();
+        return {{}, error ? error : ERROR_BUSY};
+    }
     const DWORD current = GetClipboardSequenceNumber();
-    if (current == sequence) return true;
+    if (current == sequence) return {};
     sequence = current;
-    if (GetClipboardOwner() == window || excludesHistory()) return true;
+    if (GetClipboardOwner() == window || excludesHistory()) return {};
     UINT format{};
     HANDLE handle{};
     const UINT png = RegisterClipboardFormatW(L"PNG");
@@ -149,17 +167,18 @@ bool ClipboardHistory::capture(HWND window) {
                                  static_cast<UINT>(CF_DIB), png, static_cast<UINT>(CF_UNICODETEXT)}) {
         if (!candidate) continue;
         const auto limit = candidate == CF_HDROP || candidate == CF_UNICODETEXT ? maxEntry : maxImage;
-        if (const auto data = GetClipboardData(candidate); data && GlobalSize(data) > 0 &&
-            GlobalSize(data) <= limit) {
+        const auto data = GetClipboardData(candidate);
+        const auto bytes = data ? GlobalSize(data) : 0;
+        if (bytes && bytes <= limit) {
             format = candidate;
             handle = data;
             break;
         }
     }
-    if (!handle) return true;
+    if (!handle) return {};
     const size_t size = GlobalSize(handle);
     const auto* memory = static_cast<const uint8_t*>(GlobalLock(handle));
-    if (!memory || !size) return true;
+    if (!memory || !size) return {};
     struct Locked {
         HANDLE handle;
         ~Locked() { release(); }
@@ -174,7 +193,7 @@ bool ClipboardHistory::capture(HWND window) {
         const auto* begin = reinterpret_cast<const wchar_t*>(memory);
         const auto* limit = begin + size / sizeof(wchar_t);
         const auto* end = std::find(begin, limit, L'\0');
-        if (end == begin || end == limit) return true;
+        if (end == begin || end == limit) return {};
         entry.title.assign(begin, std::min(end, begin + std::min<size_t>(1024, end - begin)));
         const std::wstring_view title(entry.title);
         const auto start = title.find_first_not_of(L" \t\r\n");
@@ -189,7 +208,7 @@ bool ClipboardHistory::capture(HWND window) {
             entry.kind = Kind::Files;
             const auto drop = reinterpret_cast<HDROP>(handle);
             const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-            if (!count) return true;
+            if (!count) return {};
             const UINT length = DragQueryFileW(drop, 0, nullptr, 0);
             if (length > 0 && length <= 32767) {
                 std::wstring path(static_cast<size_t>(length) + 1, L'\0');
@@ -206,39 +225,170 @@ bool ClipboardHistory::capture(HWND window) {
     }
     locked.release();
     clipboard.close();
-    if (entry.kind == Kind::Image) describeImage(entry, png);
-    std::erase_if(history, [&](const Entry& old) {
-        return entry.format == old.format && entry.data == old.data;
-    });
-    history.insert(history.begin(), std::move(entry));
-    size_t total{};
-    size_t keep{};
-    for (const auto& item : history) {
-        total += item.data.size() + item.preview.size() + (item.title.size() + item.detail.size()) * sizeof(wchar_t);
-        if (total > maxHistory || keep == maxCount) break;
-        ++keep;
+    return {std::move(entry)};
+}
+
+size_t bytesUsed(const Entry& entry) {
+    return entry.data.size() + entry.preview.size() +
+        (entry.title.size() + entry.detail.size()) * sizeof(wchar_t);
+}
+}
+
+struct ClipboardHistory::State {
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    HWND owner{};
+    bool pending{};
+    uint64_t generation{};
+    History processed;
+    std::optional<History> answer;
+    std::jthread worker;
+
+    void run(std::stop_token stop) {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD sequence{};
+        while (!stop.stop_requested()) {
+            std::unique_lock lock(mutex);
+            if (!wake.wait(lock, stop, [&] { return pending; })) break;
+            pending = false;
+            const HWND target = owner;
+            const auto request = generation;
+            lock.unlock();
+
+            try {
+                auto snapshot = readClipboard(target, sequence);
+                for (int attempt = 0; snapshot.clipboardError && attempt < 3; ++attempt) {
+                    lock.lock();
+                    wake.wait_for(lock, stop, std::chrono::milliseconds(60),
+                        [&] { return pending || generation != request; });
+                    const bool superseded = pending || generation != request || stop.stop_requested();
+                    lock.unlock();
+                    if (superseded) break;
+                    snapshot = readClipboard(target, sequence);
+                }
+                if (!snapshot.entry) {
+                    if (snapshot.clipboardError && !stop.stop_requested()) {
+                        const std::lock_guard guard(mutex);
+                        if (!pending && generation == request)
+                            diagnostics::log(diagnostics::Event::ClipboardBusy, diagnostics::Domain::Win32,
+                                             snapshot.clipboardError);
+                    }
+                    continue;
+                }
+                if (stop.stop_requested()) break;
+                auto entry = std::move(*snapshot.entry);
+                if (entry.kind == Kind::Image && SUCCEEDED(com)) {
+                    describeImage(entry, RegisterClipboardFormatW(L"PNG"));
+                    if (entry.preview.empty())
+                        diagnostics::log(diagnostics::Event::ClipboardPreview, diagnostics::Domain::Internal, 1);
+                }
+                auto item = std::make_shared<const Entry>(std::move(entry));
+                History next;
+                {
+                    const std::lock_guard guard(mutex);
+                    if (generation != request || stop.stop_requested()) continue;
+                    next = processed;
+                }
+                // Exact comparisons and budget checks stay on the worker.
+                std::erase_if(next, [&](const auto& old) {
+                    return old->format == item->format && old->data == item->data;
+                });
+                next.insert(next.begin(), std::move(item));
+                size_t total{}, keep{};
+                for (const auto& current : next) {
+                    total += bytesUsed(*current);
+                    if (total > maxHistory || keep == maxCount) break;
+                    ++keep;
+                }
+                next.resize(keep);
+                const std::lock_guard guard(mutex);
+                if (owner && generation == request && !stop.stop_requested()) {
+                    processed = std::move(next);
+                    answer = processed;
+                    PostMessageW(owner, ClipboardHistory::changed, 0, 0);
+                }
+            } catch (...) {
+                diagnostics::log(diagnostics::Event::ClipboardWorker, diagnostics::Domain::Internal, 1);
+            }
+        }
+        if (SUCCEEDED(com)) CoUninitialize();
     }
-    history.resize(keep);
+};
+
+ClipboardHistory::ClipboardHistory() = default;
+ClipboardHistory::~ClipboardHistory() { cancel(); }
+
+void ClipboardHistory::capture(HWND window) {
+    try {
+        if (!state) {
+            auto pending = std::make_unique<State>();
+            pending->worker = std::jthread([worker = pending.get()](std::stop_token stop) { worker->run(stop); });
+            state = std::move(pending);
+        }
+        const std::lock_guard lock(state->mutex);
+        state->owner = window;
+        state->pending = true;
+        state->wake.notify_one();
+    } catch (...) {
+        diagnostics::log(diagnostics::Event::ClipboardWorker, diagnostics::Domain::Internal, 2);
+    }
+}
+
+bool ClipboardHistory::receive() {
+    if (!state) return false;
+    std::optional<History> answer;
+    {
+        const std::lock_guard lock(state->mutex);
+        answer = std::exchange(state->answer, std::nullopt);
+    }
+    if (!answer) return false;
+    history = std::move(*answer);
     return true;
+}
+
+void ClipboardHistory::clear() {
+    history.clear();
+    if (!state) return;
+    const std::lock_guard lock(state->mutex);
+    ++state->generation;
+    state->pending = false;
+    state->processed.clear();
+    state->answer.reset();
+    state->wake.notify_one();
+}
+
+void ClipboardHistory::cancel() {
+    if (!state) return;
+    {
+        const std::lock_guard lock(state->mutex);
+        state->owner = nullptr;
+        state->pending = false;
+    }
+    state->worker.request_stop();
 }
 
 bool ClipboardHistory::restore(HWND window, size_t index) {
     if (index >= history.size()) return false;
-    const auto& item = history[index];
-    OpenedClipboard clipboard(window);
-    if (!clipboard.open) return false;
+    const auto& item = *history[index];
+    const auto fail = [](DWORD code) {
+        diagnostics::log(diagnostics::Event::ClipboardRestore, diagnostics::Domain::Win32, code);
+        return false;
+    };
     const HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, item.data.size());
-    if (!memory) return false;
+    if (!memory) return fail(GetLastError());
     auto* destination = GlobalLock(memory);
     if (!destination) {
+        const auto error = GetLastError();
         GlobalFree(memory);
-        return false;
+        return fail(error);
     }
     std::memcpy(destination, item.data.data(), item.data.size());
     GlobalUnlock(memory);
-    if (!EmptyClipboard() || !SetClipboardData(item.format, memory)) {
+    OpenedClipboard clipboard(window);
+    if (!clipboard.open || !EmptyClipboard() || !SetClipboardData(item.format, memory)) {
+        const auto error = GetLastError();
         GlobalFree(memory);
-        return false;
+        return fail(error);
     }
     markLocal();
     return true;
@@ -246,12 +396,12 @@ bool ClipboardHistory::restore(HWND window, size_t index) {
 
 size_t ClipboardHistory::count(Kind filter) const {
     if (filter == Kind::All) return history.size();
-    return std::ranges::count(history, filter, &Entry::kind);
+    return std::ranges::count(history, filter, [](const auto& entry) { return entry->kind; });
 }
 
 std::optional<size_t> ClipboardHistory::index(Kind filter, size_t position) const {
     for (size_t i = 0; i < history.size(); ++i) {
-        if (filter != Kind::All && history[i].kind != filter) continue;
+        if (filter != Kind::All && history[i]->kind != filter) continue;
         if (position == 0) return i;
         --position;
     }

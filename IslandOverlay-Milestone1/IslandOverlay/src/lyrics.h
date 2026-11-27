@@ -8,7 +8,7 @@
 
 class Lyrics {
 public:
-    enum class Status { Idle, Loading, Ready, Missing, Unavailable };
+    enum class Status { Idle, Loading, Retrying, Ready, Missing, Unavailable };
     struct Line {
         double at;
         std::wstring text;
@@ -18,7 +18,9 @@ public:
     void lookup(HWND window, UINT message, uint64_t track, std::wstring_view title,
                 std::wstring_view artist, double duration);
     void receive();
+    void allowRetry();
     void pause();
+    void cancel();
     void stop();
     Status status() const { return currentStatus; }
     const std::vector<Line>& lines() const { return currentLines; }

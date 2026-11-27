@@ -57,7 +57,7 @@ std::optional<float> DisplayBrightness::open(HMONITOR monitor) {
     if (!nameSpace || FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
         IID_PPV_ARGS(locator.GetAddressOf())))) return std::nullopt;
     ComPtr<IWbemServices> connection;
-    if (FAILED(locator->ConnectServer(nameSpace.get(), nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+    if (FAILED(locator->ConnectServer(nameSpace.get(), nullptr, nullptr, nullptr, WBEM_FLAG_CONNECT_USE_MAX_WAIT, nullptr, nullptr,
         connection.GetAddressOf()))) return std::nullopt;
     if (FAILED(CoSetProxyBlanket(connection.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
         RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE))) return std::nullopt;

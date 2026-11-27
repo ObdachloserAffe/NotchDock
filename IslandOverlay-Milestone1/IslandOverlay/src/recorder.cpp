@@ -1,4 +1,5 @@
 #include "recorder.h"
+#include "diagnostics.h"
 
 #include <mfapi.h>
 #include <mfidl.h>
@@ -217,7 +218,11 @@ void ScreenRecorder::start(HWND window, UINT message, RECT monitor) {
     if (current == Status::Starting || current == Status::Recording || current == Status::Saving) return;
     if (worker.joinable()) worker.join();
     output = recordingPath();
-    if (output.empty()) { phase = Status::Failed; return; }
+    if (output.empty()) {
+        diagnostics::log(diagnostics::Event::RecorderFailure, diagnostics::Domain::Internal, 1);
+        phase = Status::Failed;
+        return;
+    }
     phase = Status::Starting;
     try {
         worker = std::jthread([this, window, message, monitor](std::stop_token stop) {
@@ -234,11 +239,17 @@ void ScreenRecorder::start(HWND window, UINT message, RECT monitor) {
                 }
                 CoUninitialize();
             }
-            if (!saved) DeleteFileW(output.c_str());
+            if (!saved) {
+                diagnostics::log(diagnostics::Event::RecorderFailure,
+                                 FAILED(apartment) ? diagnostics::Domain::HResult : diagnostics::Domain::Internal,
+                                 FAILED(apartment) ? static_cast<DWORD>(apartment) : 2);
+                DeleteFileW(output.c_str());
+            }
             phase = saved ? Status::Saved : Status::Failed;
             PostMessageW(window, message, 0, 0);
         });
     } catch (...) {
+        diagnostics::log(diagnostics::Event::RecorderFailure, diagnostics::Domain::Internal, 3);
         phase = Status::Failed;
     }
 }
