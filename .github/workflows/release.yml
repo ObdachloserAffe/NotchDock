@@ -1,0 +1,73 @@
+name: Publish NotchDock installer
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (for example v0.1.0.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Validate tag
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw 'Expected a release tag of the form vMAJOR.MINOR.PATCH.BUILD.'
+          }
+
+      - name: Check out tagged source
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Build x64 installer
+        shell: pwsh
+        run: |
+          # The windows-2022 image includes Visual Studio 2022 and Inno Setup.
+          .\scripts\build_installer.ps1
+          $installers = @(Get-ChildItem -LiteralPath dist -Filter 'NotchDock-Setup-*-x64.exe' -File)
+          $expected = "NotchDock-Setup-$($env:RELEASE_TAG.Substring(1))-x64.exe"
+          if ($installers.Count -ne 1 -or $installers[0].Name -cne $expected) {
+            throw "Expected exactly one installer named $expected. Check NotchDock/src/app.rc."
+          }
+
+      - name: Publish only the installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $name = "NotchDock-Setup-$($tag.Substring(1))-x64.exe"
+          $installer = Join-Path dist $name
+          $releaseJson = gh release view $tag --json assets
+          if ($LASTEXITCODE) {
+            gh release create $tag $installer --verify-tag --title "NotchDock $tag" --generate-notes
+          } else {
+            $assets = ($releaseJson | ConvertFrom-Json).assets
+            if (@($assets | Where-Object { $_.name -cne $name }).Count) {
+              throw "Release $tag already contains unexpected assets."
+            }
+            if (@($assets | Where-Object { $_.name -ceq $name }).Count) {
+              Write-Host "Release $tag already has its installer."
+              exit 0
+            }
+            gh release upload $tag $installer
+          }
+          if ($LASTEXITCODE) { throw "Publishing release $tag failed." }

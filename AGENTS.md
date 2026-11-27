@@ -112,6 +112,17 @@ git log -1 --oneline
 
 Öffne den Klon in Codex und lass diese Datei lesen. Baue anschließend zuerst aus einem leeren Build-Verzeichnis. Native Taskleiste, eigene Alt+Tab-Modi und Gerätezugriff auch im Benutzerkonto ohne Administratorrechte prüfen.
 
+### GitHub-Release
+
+Produktversion in `NotchDock/src/app.rc` setzen, committen und auf `main` pushen. Anschließend den passenden vierteiligen Tag auf dem Release-Commit veröffentlichen.
+
+```powershell
+git tag -a v0.1.0.0 -m "NotchDock 0.1.0.0"
+git push origin refs/tags/v0.1.0.0
+```
+
+`.github/workflows/release.yml` nutzt Inno Setup auf `windows-2022` und baut den getaggten Quellstand mit `scripts/build_installer.ps1`. Als Release-Asset wird ausschließlich die zum Tag passende x64-Setup-EXE hochgeladen. Ein manueller Lauf verwendet einen vorhandenen Tag. Prüfe nach dem Lauf unter **Releases**, ob der Installer vorhanden ist.
+
 ## Bisher verifiziert
 
 - Single-EXE-Setup mit Inno Setup 6.7.3 und statischem x64-Payload unter Windows 11 geprüft. Installation ins separate Testverzeichnis, erneutes Setup bei laufender Ersatz-Taskleiste und Deinstallation bei laufender App waren erfolgreich. Autostart und Rückkehr der Windows-Taskleiste wurden kontrolliert. Die Hardware-Abnahme auf frischen Windows-10-/11-Systemen bleibt offen.
@@ -136,6 +147,6 @@ Für Messwerte und Testergebnisse die [Hardware-Abnahmevorlage](NotchDock/HARDWA
 | Spielleiste | FPS und Sensorwerte in echten Spielen auf unterschiedlichen GPUs abnehmen. CPU-Temperatur und exklusives Vollbild sind offen. |
 
 1. Hardware-Abnahme nachvollziehbar mit OS-Build, Treiber, Display-Skalierung und Messwerten dokumentieren. Für reproduzierbare Durchläufe den [Testplan](NotchDock/TESTPLAN.md) verwenden.
-2. Automatisierten Release-Build und Regressionstests für Shell-Recovery, Transfer und Worker-Lebensdauer einrichten.
+2. Automatisierten Release-Build mit dem ersten Tag abnehmen und Regressionstests für Shell-Recovery, Transfer und Worker-Lebensdauer einrichten.
 3. Transportverschlüsselung für den Handy-Transfer und Barrierefreiheit priorisieren. Der aktuelle QR-Transfer ist nur für vertrauenswürdige lokale Netze vorgesehen.
 4. Vor Vertrieb den Installer auf Zielhardware abnehmen sowie Signierung, Veröffentlichung und Support-Ablauf festlegen. Lizenz, Datenschutztexte und Freigabe der externen Dienste klären.

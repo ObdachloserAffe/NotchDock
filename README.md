@@ -59,6 +59,17 @@ Für einen signierten Payload die App-EXE vor dem Inno-Setup-Lauf signieren. Den
 - **Update.** Mit laufender Notch und ersetzter Taskleiste installieren. Prüfen, ob NotchDock regulär endet und die Windows-Taskleiste wieder sichtbar wird, bevor die EXE ausgetauscht wird. Bei blockierter Anwendung muss Setup abbrechen.
 - **Deinstallation.** Mit aktivem Autostart und laufender Notch deinstallieren. Prüfen, ob die Windows-Taskleiste zurückkehrt und Programmdateien, Verknüpfungen sowie der zur Installation gehörende Autostart-Eintrag entfernt werden.
 
+## GitHub-Release veröffentlichen
+
+Setze die vierteilige Produktversion in `NotchDock/src/app.rc` und pushe den Commit auf `main`. Erstelle den passenden Tag auf diesem Commit, zum Beispiel für Version 0.1.0.0.
+
+```powershell
+git tag -a v0.1.0.0 -m "NotchDock 0.1.0.0"
+git push origin refs/tags/v0.1.0.0
+```
+
+Der Workflow **Publish NotchDock installer** baut den getaggten Stand und hängt genau eine Setup-EXE an das Release. GitHub erzeugt seine Quellcode-Archive separat. Für einen manuellen Lauf unter **Actions → Run workflow** den vorhandenen Tag eingeben. Tag und Produktversion müssen übereinstimmen.
+
 ## Netzwerk, Daten und Geräte
 
 - **Handy-Transfer.** Öffne **Ablage → Handy-Transfer**, scanne den QR-Code und gib am Handy den sechsstelligen Code von der Notch ein. Ein gekoppelter Browser kann fünf Minuten lang Dateien senden und empfangen. Die Verbindung verwendet unverschlüsseltes HTTP im lokalen Netz. Nutze dafür ein vertrauenswürdiges Netz. Empfangene Dateien landen in `NotchDock` unter dem in Windows konfigurierten Download-Ordner. Der Ordner kann synchronisiert sein. Kann Windows die Herkunftsmarkierung nicht speichern, wird der Upload verworfen.
