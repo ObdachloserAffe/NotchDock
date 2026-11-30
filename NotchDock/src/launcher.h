@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <array>
 #include <string>
+#include <vector>
 
 struct IWICImagingFactory;
 struct IWICBitmap;
@@ -16,6 +17,9 @@ public:
     void load();
     void edit(HWND owner, size_t index);
     bool launch(HWND owner, size_t index) const;
+    static bool launchTarget(HWND owner, const std::wstring& target);
+    static std::vector<Shortcut> installedApps();
+    static HICON shellIcon(const std::wstring& target);
     static bool capture(Capture action);
     static bool icon(const std::wstring& target, int size, IWICImagingFactory* factory,
                      IWICBitmap** bitmap);

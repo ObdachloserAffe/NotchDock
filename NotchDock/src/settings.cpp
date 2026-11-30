@@ -13,7 +13,7 @@ namespace {
 constexpr wchar_t registry[] = L"Software\\IslandOverlay\\Appearance";
 constexpr wchar_t windowClass[] = L"IslandOverlay.Appearance";
 constexpr int width = 662;
-constexpr int height = 439;
+constexpr int height = 493;
 constexpr int contentLeft = 158;
 constexpr int closeLeft = width - 36;
 constexpr int sidebarTop = 53;
@@ -46,6 +46,7 @@ constexpr wchar_t uploadFolderKey[] = L"PhoneReceiveFolder";
 constexpr int folderButtonTop = 387;
 constexpr int folderButtonBottom = 413;
 constexpr int folderResetLeft = contentLeft + 138;
+constexpr int startMenuSwitchTop = 445;
 constexpr PCWSTR switcherLabels[]{L"Standard", L"Coverflow", L"Snap-Zoom", L"Gleitschiene",
                                  L"Spring", L"Fade-Scale", L"F\u00E4cher", L"W\u00FCrfel"};
 constexpr RECT switcherChoice(int index) {
@@ -149,6 +150,7 @@ void Settings::load() {
     clockEnabled = readValue(L"DesktopClock", 0, 2) != 0;
     values.maximizeBehindDock = readValue(L"MaximizeBehindDock", 0, 2) != 0;
     values.gameStrip = readValue(L"GameStrip", 0, 2) != 0;
+    values.customStart = readValue(L"CustomStartMenu", 0, 2) != 0;
     values.switcherStyle = static_cast<WindowSwitcher::Style>(readValue(L"WindowSwitcherStyle", 0, ARRAYSIZE(switcherLabels)));
     for (int i = 0; i < 2; ++i) {
         const auto stored = readValue(shortcutsKeys[i], 0, 0x1000000);
@@ -176,6 +178,7 @@ void Settings::save() const {
     put(L"DesktopClock", clockEnabled ? 1 : 0);
     put(L"MaximizeBehindDock", values.maximizeBehindDock ? 1 : 0);
     put(L"GameStrip", values.gameStrip ? 1 : 0);
+    put(L"CustomStartMenu", values.customStart ? 1 : 0);
     put(L"WindowSwitcherStyle", static_cast<DWORD>(values.switcherStyle));
     for (int i = 0; i < 2; ++i)
         put(shortcutsKeys[i], (shortcuts[i].modifiers << 16) | shortcuts[i].key);
@@ -366,6 +369,14 @@ void Settings::pick(int x, int y) {
         return;
     }
     if (section == systemSection) {
+        if (x >= px(startupSwitchLeft) && x < px(startupSwitchLeft + startupSwitchWidth) &&
+            y >= px(startMenuSwitchTop) && y < px(startMenuSwitchTop + startupSwitchHeight)) {
+            values.customStart = !values.customStart;
+            save();
+            InvalidateRect(window, nullptr, FALSE);
+            if (owner) PostMessageW(owner, changed, 0, 0);
+            return;
+        }
         if (y >= px(folderButtonTop) && y < px(folderButtonBottom)) {
             if (x >= px(contentLeft) && x < px(contentLeft + 130)) changeReceiveFolder(false);
             if (!uploadFolder.empty() && x >= px(folderResetLeft) && x < px(folderResetLeft + 98))
@@ -590,6 +601,10 @@ void Settings::paint() {
         }
         text(uploadFolder.empty() ? L"Downloads\\NotchDock" : uploadFolder.c_str(),
              contentLeft, 414, width - 18, 433, muted);
+        text(L"NotchDock-Startmen\u00FC", contentLeft, 437, startupSwitchLeft - 12, 461, white, true);
+        text(L"Startknopf und einzelne Windows-Taste verwenden.",
+             contentLeft, 461, startupSwitchLeft - 12, 481, muted);
+        drawSwitch(startMenuSwitchTop, values.customStart);
     }
     SelectObject(dc, previousFont);
     if (heading) DeleteObject(heading);

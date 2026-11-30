@@ -142,7 +142,31 @@ void Launcher::edit(HWND owner, size_t index) {
 
 bool Launcher::launch(HWND owner, size_t index) const {
     if (index >= slots.size() || slots[index].target.empty()) return false;
-    const auto path = shellTarget(slots[index].target);
+    return launchTarget(owner, slots[index].target);
+}
+
+std::vector<Launcher::Shortcut> Launcher::installedApps() {
+    std::vector<Shortcut> entries;
+    ComPtr<IShellItem> apps;
+    ComPtr<IEnumShellItems> list;
+    if (FAILED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr,
+            IID_PPV_ARGS(apps.GetAddressOf()))) ||
+        FAILED(apps->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(list.GetAddressOf())))) return entries;
+    ComPtr<IShellItem> item;
+    while (list->Next(1, item.ReleaseAndGetAddressOf(), nullptr) == S_OK) {
+        auto name = nameOf(item.Get(), SIGDN_NORMALDISPLAY);
+        auto target = nameOf(item.Get(), SIGDN_DESKTOPABSOLUTEPARSING);
+        if (!name.empty() && !target.empty()) entries.push_back({std::move(name), std::move(target)});
+    }
+    std::ranges::sort(entries, [](const auto& left, const auto& right) {
+        return _wcsicmp(left.name.c_str(), right.name.c_str()) < 0;
+    });
+    return entries;
+}
+
+bool Launcher::launchTarget(HWND owner, const std::wstring& target) {
+    if (target.empty()) return false;
+    const auto path = shellTarget(target);
     PIDLIST_ABSOLUTE item{};
     if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &item, 0, nullptr))) {
         SHELLEXECUTEINFOW execute{sizeof(execute)};
@@ -172,16 +196,22 @@ bool Launcher::icon(const std::wstring& target, int size, IWICImagingFactory* fa
             if (SUCCEEDED(result)) return true;
         }
     }
+    const auto icon = shellIcon(target);
+    if (!icon) return false;
+    const auto result = factory->CreateBitmapFromHICON(icon, bitmap);
+    DestroyIcon(icon);
+    return SUCCEEDED(result);
+}
+
+HICON Launcher::shellIcon(const std::wstring& target) {
+    const auto path = shellTarget(target);
     PIDLIST_ABSOLUTE item{};
-    if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &item, 0, nullptr))) return false;
+    if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &item, 0, nullptr))) return nullptr;
     SHFILEINFOW info{};
     SHGetFileInfoW(reinterpret_cast<PCWSTR>(item), 0, &info, sizeof(info),
                    SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON);
     CoTaskMemFree(item);
-    if (!info.hIcon) return false;
-    const HRESULT result = factory->CreateBitmapFromHICON(info.hIcon, bitmap);
-    DestroyIcon(info.hIcon);
-    return SUCCEEDED(result);
+    return info.hIcon;
 }
 
 bool Launcher::capture(Capture action) {
