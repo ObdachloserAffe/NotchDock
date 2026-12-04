@@ -27,6 +27,16 @@ inline constexpr LiquidGlassStyle liquid{
      {0.78f, 0x17171D, 0.22f}, {1.00f, 0x08080D, 0.38f}}
 };
 inline constexpr float fallbackSurfaceAngle = 0.25f, fallbackRimAngle = 0.48f;
+struct SettingsGlassStyle {
+    float rimWidth, shadowRadius, shadowOpacity, sidebarOpacity;
+    int sidebarFadeDip;
+    Stop rim[5];
+};
+inline constexpr SettingsGlassStyle settingsGlass{
+    1.65f, 8.0f, 0.22f, 0.30f, 12,
+    {{0.00f, 0xFFFFFF, 1.0f}, {0.24f, 0xFFFFFF, 0.52f}, {0.55f, 0xFFFFFF, 0.17f},
+     {0.78f, 0x17171D, 0.22f}, {1.00f, 0x08080D, 0.38f}}
+};
 
 inline void surfaceStops(unsigned color, Stop (&stops)[5], bool live = false) {
     if (live) {
@@ -53,9 +63,9 @@ inline constexpr Stop rimStops[]{
 
 inline const Stop (&edgeStops(bool live))[5] { return live ? liquid.rim : rimStops; }
 
-inline unsigned shadow(float fraction) {
+inline unsigned shadow(float fraction, float opacity = liquid.shadowOpacity) {
     const auto fade = std::clamp(fraction, 0.0f, 1.0f);
-    return static_cast<unsigned>(liquid.shadowOpacity * fade * fade * 255) << 24;
+    return static_cast<unsigned>(opacity * fade * fade * 255) << 24;
 }
 
 inline unsigned contrastInk(unsigned fill) {
@@ -113,11 +123,11 @@ inline unsigned roundedCoverage(int x, int y, int width, int height, float radiu
     return static_cast<unsigned>(std::lround(std::clamp(radius + 0.5f - distance, 0.0f, 1.0f) * 255));
 }
 
-inline unsigned roundedShadow(int x, int y, int width, int height, float corner, float spread) {
+inline unsigned roundedShadow(int x, int y, int width, int height, float corner, float spread, float opacity) {
     const float px = x + 0.5f, py = y + 0.5f;
     const float dx = std::max({0.0f, corner - px, px - (width - corner)});
     const float dy = std::max({0.0f, corner - py, py - (height - corner)});
-    return shadow(1.0f - (std::hypot(dx, dy) - corner) / spread);
+    return shadow(1.0f - (std::hypot(dx, dy) - corner) / spread, opacity);
 }
 
 class Frame {

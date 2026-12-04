@@ -1027,6 +1027,7 @@ struct Dock::State {
 
     void buildGlassPane(int width, int height, bool hasBackdrop) {
         glassPane.resize(static_cast<size_t>(width) * height);
+        if (hasBackdrop) liveGlass.prepare(width, height);
         const bool hasShape = glassShape.size() == static_cast<size_t>(width) * height;
         const auto coverageAt = [&](int x, int y) -> unsigned {
             if (x < 0 || x >= width || y < 0 || y >= height) return 0;

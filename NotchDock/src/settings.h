@@ -54,6 +54,7 @@ private:
     void changeReceiveFolder(bool reset);
     void shapeWindow();
     void centerWindow(UINT dpi);
+    int shadowPadding(UINT dpi) const;
     void save() const;
     int selected(int row) const;
     int px(int value) const;

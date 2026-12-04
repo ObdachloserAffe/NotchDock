@@ -254,13 +254,20 @@ static RECT centeredSettingsBounds(UINT dpi) {
 }
 
 void Settings::centerWindow(UINT dpi) {
-    const auto bounds = centeredSettingsBounds(dpi);
+    auto bounds = centeredSettingsBounds(dpi);
+    if (IsRectEmpty(&bounds)) return;
+    const int padding = shadowPadding(dpi);
+    InflateRect(&bounds, padding, padding);
     RECT current{};
-    if (IsRectEmpty(&bounds) || (GetWindowRect(window, &current) && EqualRect(&bounds, &current))) return;
+    if (GetWindowRect(window, &current) && EqualRect(&bounds, &current)) return;
     const bool alreadyCentering = std::exchange(centering, true);
     SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
                  bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
     centering = alreadyCentering;
+}
+
+int Settings::shadowPadding(UINT dpi) const {
+    return liveGlass->enabled() ? MulDiv(static_cast<int>(glass::settingsGlass.shadowRadius), dpi ? dpi : 96, 96) : 0;
 }
 
 void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
@@ -285,9 +292,9 @@ void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
         shapeWindow();
     }
     if (foreground != window) previousForeground = foreground;
-    centerWindow(GetDpiForWindow(window));
     SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     liveGlass->sync(window, (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) != 0);
+    centerWindow(GetDpiForWindow(window));
     BOOL animations{};
     if (created && liveGlass->enabled() &&
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && animations) {
@@ -368,6 +375,10 @@ void Settings::changeReceiveFolder(bool reset) {
 }
 
 void Settings::pick(int x, int y) {
+    const int padding = shadowPadding(GetDpiForWindow(window));
+    x -= padding;
+    y -= padding;
+    if (x < 0 || y < 0 || x >= px(width) || y >= px(height)) return;
     if (x >= px(closeLeft) && y < px(36)) { close(); return; }
     if (x >= px(12) && x < px(contentLeft - 18)) {
         for (int i = 0; i < ARRAYSIZE(sections); ++i) {
@@ -459,8 +470,9 @@ void Settings::pick(int x, int y) {
                 case 4:
                     values.surface = static_cast<Appearance::Surface>(i);
                     setPerPixelSurface(window, values.surface == Appearance::Surface::Glass);
-                    shapeWindow();
                     liveGlass->sync(window, values.surface == Appearance::Surface::Glass);
+                    centerWindow(GetDpiForWindow(window));
+                    shapeWindow();
                     break;
                 }
                 save();
@@ -480,19 +492,23 @@ void Settings::paint() {
     GetClientRect(window, &client);
     glass::Frame frame(client.right, client.bottom);
     const bool glassMode = (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
+    const int padding = shadowPadding(GetDpiForWindow(window));
+    const int paneWidth = client.right - 2 * padding;
+    const int paneHeight = client.bottom - 2 * padding;
     bool presented = !glassMode;
     const HDC dc = frame.pixels ? frame.dc : screen;
+    if (padding) SetViewportOrgEx(dc, padding, padding, nullptr);
     const auto rounded = [&](int left, int top, int right, int bottom, int radius, COLORREF color) {
         if (frame.pixels && radius > 0) {
             GdiFlush();
             const int x = px(left), y = px(top), w = px(right) - x, h = px(bottom) - y;
             const float corner = std::min(px(radius), std::min(w, h)) / 2.0f;
             const unsigned rgb = (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
-            for (int row = std::max(y, 0); row < std::min(y + h, static_cast<int>(client.bottom)); ++row) {
-                for (int col = std::max(x, 0); col < std::min(x + w, static_cast<int>(client.right)); ++col) {
+            for (int row = std::max(y, 0); row < std::min(y + h, paneHeight); ++row) {
+                for (int col = std::max(x, 0); col < std::min(x + w, paneWidth); ++col) {
                     const auto mask = glass::roundedCoverage(col - x, row - y, w, h, corner);
                     if (!mask) continue;
-                    auto& pixel = frame.pixels[static_cast<size_t>(row) * client.right + col];
+                    auto& pixel = frame.pixels[static_cast<size_t>(row + padding) * client.right + col + padding];
                     pixel = glass::over(glass::coverage(rgb | 0xFF000000, mask), pixel | 0xFF000000);
                 }
             }
@@ -511,12 +527,14 @@ void Settings::paint() {
     };
     const auto background = values.backgroundColor();
     const auto accent = values.accentColor();
-    const bool hasBackdrop = glassMode && liveGlass->ready(window);
+    const bool hasBackdrop = glassMode && liveGlass->ready(window, padding);
+    if (hasBackdrop) liveGlass->prepare(paneWidth, paneHeight);
     const auto controlInk = [&](unsigned fill, COLORREF fallback) {
         return hasBackdrop ? rgb(glass::contrastInk(fill)) : fallback;
     };
     const auto fill = CreateSolidBrush(rgb(background));
-    FillRect(dc, &client, fill);
+    const RECT pane{0, 0, paneWidth, paneHeight};
+    FillRect(dc, &pane, fill);
     DeleteObject(fill);
     SetBkMode(dc, TRANSPARENT);
     const auto font = [&](int size, int weight) {
@@ -531,6 +549,19 @@ void Settings::paint() {
     const COLORREF muted = glassMode ? RGB(225, 225, 225) : RGB(172, 172, 172);
     glass::Stop stops[5];
     glass::surfaceStops(background, stops, hasBackdrop);
+    const float sidebarEdge = static_cast<float>(px(contentLeft - 18));
+    const float sidebarFade = static_cast<float>(std::max(1, px(glass::settingsGlass.sidebarFadeDip)));
+    const auto tintAt = [&](int x, int y) {
+        return glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
+                            paneWidth * (hasBackdrop ? glass::liquid.surfaceAngle : glass::fallbackSurfaceAngle),
+                            static_cast<float>(paneHeight));
+    };
+    const auto sidebarTint = [&](unsigned tint, int x) {
+        if (!hasBackdrop || x >= sidebarEdge) return tint;
+        const auto weight = std::clamp((sidebarEdge - x) / sidebarFade, 0.0f, 1.0f);
+        const unsigned alpha = static_cast<unsigned>(glass::settingsGlass.sidebarOpacity * weight * 255);
+        return glass::over(glass::coverage(background | 0xFF000000, alpha), tint);
+    };
     const auto text = [&](PCWSTR value, int left, int top, int right, int bottom, COLORREF color,
                           bool bold = false, bool center = false) {
         RECT target{px(left), px(top), px(right), px(bottom)};
@@ -539,11 +570,12 @@ void Settings::paint() {
             SIZE textSize{};
             GetTextExtentPoint32W(dc, value, lstrlenW(value), &textSize);
             const int last = std::max<int>(target.left, std::min(target.right, target.left + textSize.cx) - 1);
-            const int y = std::clamp<int>((target.top + target.bottom) / 2, 0, client.bottom - 1);
+            const int y = std::clamp<int>((target.top + target.bottom) / 2, 0, paneHeight - 1);
             const auto inkAt = [&](int x) {
-                const auto tint = glass::pixel(stops, 0, static_cast<float>(y), 0, static_cast<float>(client.bottom));
+                x = std::clamp(x, 0, paneWidth - 1);
+                const auto tint = sidebarTint(tintAt(x, y), x);
                 return glass::contrastInk(glass::over(tint, liveGlass->sample(
-                    std::clamp<int>(x, 0, client.right - 1), y, client.right, client.bottom)));
+                    x, y, paneWidth, paneHeight)));
             };
             const auto first = inkAt(target.left);
             if (first == inkAt((target.left + last) / 2) && first == inkAt(last)) {
@@ -667,30 +699,36 @@ void Settings::paint() {
     if (frame.pixels && glassMode) {
         const float corner = px(20) / 2.0f;
         const float border = static_cast<float>(std::max(1, px(1))) *
-            (hasBackdrop ? glass::liquid.rimWidth : 1.0f);
-        const float shadowRadius = static_cast<float>(std::max(1, px(static_cast<int>(glass::liquid.shadowRadius))));
+            (hasBackdrop ? glass::settingsGlass.rimWidth : 1.0f);
+        const int interiorInset = static_cast<int>(std::ceil(corner + border));
+        SetViewportOrgEx(frame.dc, 0, 0, nullptr);
         GdiFlush();
         for (int y = 0; y < client.bottom; ++y) {
+            const auto rowTint = hasBackdrop ? tintAt(0, y - padding) : 0;
             for (int x = 0; x < client.right; ++x) {
                 auto& pixel = frame.pixels[y * client.right + x];
-                const unsigned color = pixel & 0xFFFFFF;
-                const unsigned outer = glass::roundedCoverage(x, y, client.right, client.bottom, corner);
+                const int u = x - padding, v = y - padding;
+                const bool interior = hasBackdrop && u >= interiorInset && u < paneWidth - interiorInset &&
+                    v >= interiorInset && v < paneHeight - interiorInset;
+                const unsigned outer = interior ? 255 :
+                    glass::roundedCoverage(u, v, paneWidth, paneHeight, corner);
                 if (!outer) {
-                    pixel = hasBackdrop ? glass::roundedShadow(x, y, client.right, client.bottom, corner, shadowRadius) : 0;
+                    pixel = hasBackdrop && padding ? glass::roundedShadow(u, v, paneWidth, paneHeight,
+                        corner, static_cast<float>(padding), glass::settingsGlass.shadowOpacity) : 0;
                     continue;
                 }
+                const unsigned color = pixel & 0xFFFFFF;
                 if (color == background) {
-                    pixel = glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
-                        client.right * (hasBackdrop ? glass::liquid.surfaceAngle : glass::fallbackSurfaceAngle),
-                        static_cast<float>(client.bottom));
+                    pixel = hasBackdrop ? sidebarTint(rowTint, u) : tintAt(u, v);
                     if (hasBackdrop)
-                        pixel = glass::over(pixel, liveGlass->sample(x, y, client.right, client.bottom));
-                    const unsigned inner = glass::roundedCoverage(x, y, client.right, client.bottom,
+                        pixel = glass::over(pixel, liveGlass->sample(u, v, paneWidth, paneHeight));
+                    const unsigned inner = interior ? 255 : glass::roundedCoverage(u, v, paneWidth, paneHeight,
                                                                  std::max(0.0f, corner - border), border);
                     if (inner < outer) {
-                        const auto rim = glass::pixel(glass::edgeStops(hasBackdrop), static_cast<float>(x),
-                            static_cast<float>(y), client.right * (hasBackdrop ? glass::liquid.rimAngle :
-                                glass::fallbackRimAngle), static_cast<float>(client.bottom));
+                        const auto rim = glass::pixel(hasBackdrop ? glass::settingsGlass.rim : glass::rimStops,
+                            static_cast<float>(u), static_cast<float>(v), paneWidth *
+                            (hasBackdrop ? glass::liquid.rimAngle : glass::fallbackRimAngle),
+                            static_cast<float>(paneHeight));
                         pixel = glass::over(glass::coverage(rim, (outer - inner) * 255 / outer), pixel);
                     }
                 } else {
@@ -724,6 +762,7 @@ void Settings::paint() {
         KillTimer(window, openingTimer);
         liveGlass->sync(window, false);
         setPerPixelSurface(window, false);
+        centerWindow(GetDpiForWindow(window));
         shapeWindow();
         InvalidateRect(window, nullptr, FALSE);
         UpdateWindow(window);
@@ -744,7 +783,10 @@ LRESULT CALLBACK Settings::dispatch(HWND window, UINT message, WPARAM wp, LPARAM
 LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_TIMER:
-        if (wp == glass::WindowBackdrop::timer) { liveGlass->tick(window); return 0; }
+        if (wp == glass::WindowBackdrop::timer) {
+            liveGlass->tick(window, shadowPadding(GetDpiForWindow(window)));
+            return 0;
+        }
         if (wp == openingTimer) {
             if (ui_motion::Clock::now() - openedAt >= openingDuration) {
                 opening = false;
@@ -756,7 +798,15 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
         break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
-    case WM_NCHITTEST: return HTCLIENT;
+    case WM_NCHITTEST: {
+        const int padding = shadowPadding(GetDpiForWindow(window));
+        if (!padding) return HTCLIENT;
+        POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        RECT area{};
+        if (GetWindowRect(window, &area) && InflateRect(&area, -padding, -padding) && !PtInRect(&area, point))
+            return HTTRANSPARENT;
+        return HTCLIENT;
+    }
     case WM_SYSCOMMAND:
         switch (wp & 0xFFF0) {
         case SC_MOVE:

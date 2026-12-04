@@ -1,6 +1,7 @@
 #pragma once
 
 #include "glass.h"
+#include <array>
 
 #include <cmath>
 #include <memory>
@@ -65,6 +66,7 @@ public:
                     lerpRgb(bottom[u.first], bottom[u.second], u.weight), v.weight));
             }
         }
+        softenRaster(w, h);
         return true;
     }
 
@@ -112,6 +114,29 @@ private:
                ((((from & g) * remaining + (to & g) * weight) >> 8) & g);
     }
 
+    static unsigned binomial(unsigned a, unsigned b, unsigned c) {
+        constexpr unsigned rb = 0x00FF00FF, g = 0x0000FF00;
+        return 0xFF000000 | ((((a & rb) + 2 * (b & rb) + (c & rb)) >> 2) & rb) |
+               ((((a & g) + 2 * (b & g) + (c & g)) >> 2) & g);
+    }
+
+    void softenRaster(int width, int height) {
+        filtered.resize(image.size());
+        for (int y = 0; y < height; ++y) {
+            const auto offset = static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x)
+                filtered[offset + x] = binomial(image[offset + std::max(x - 1, 0)],
+                    image[offset + x], image[offset + std::min(x + 1, width - 1)]);
+        }
+        for (int y = 0; y < height; ++y) {
+            const auto* above = filtered.data() + static_cast<size_t>(std::max(y - 1, 0)) * width;
+            const auto* row = filtered.data() + static_cast<size_t>(y) * width;
+            const auto* below = filtered.data() + static_cast<size_t>(std::min(y + 1, height - 1)) * width;
+            auto* out = image.data() + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x) out[x] = binomial(above[x], row[x], below[x]);
+        }
+    }
+
     static unsigned saturate(unsigned rgb) {
         constexpr int unity = 256;
         constexpr int saturation = static_cast<int>(liquid.saturation * unity + 0.5f);
@@ -124,7 +149,7 @@ private:
     }
 
     std::unique_ptr<Frame> frame;
-    std::vector<unsigned> source;
+    std::vector<unsigned> source, filtered;
     std::vector<Tap> lensX, lensY;
     RECT bounds{};
     unsigned previousDpi{};
@@ -220,28 +245,77 @@ public:
             }
             running = false;
             backdrop.clear();
+            prepared.clear();
+            intermediate.clear();
+            tapsX.clear();
+            tapsY.clear();
+            sourceWidth = sourceHeight = targetWidth = targetHeight = 0;
         } else if (!running && SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE)) {
             running = SetTimer(window, timer, 33, nullptr) != 0;
             if (!running) SetWindowDisplayAffinity(window, WDA_NONE);
         }
     }
 
-    void tick(HWND window) {
+    void tick(HWND window, int padding = 0) {
         RECT area{};
-        if (running && IsWindowVisible(window) && !IsIconic(window) && GetWindowRect(window, &area) &&
-            backdrop.update(area, GetDpiForWindow(window))) InvalidateRect(window, nullptr, FALSE);
+        if (!running || !IsWindowVisible(window) || IsIconic(window) || !GetWindowRect(window, &area)) return;
+        InflateRect(&area, -padding, -padding);
+        if (backdrop.update(area, GetDpiForWindow(window))) InvalidateRect(window, nullptr, FALSE);
     }
 
-    bool ready(HWND window) const {
+    bool ready(HWND window, int padding = 0) const {
         RECT area{};
-        return running && GetWindowRect(window, &area) && backdrop.matches(area);
+        if (!running || !GetWindowRect(window, &area)) return false;
+        InflateRect(&area, -padding, -padding);
+        return backdrop.matches(area);
     }
 
     bool enabled() const { return running; }
 
     uint64_t version() const { return backdrop.version(); }
 
+    void prepare(int width, int height) {
+        if (width <= 0 || height <= 0 || backdrop.image().empty()) return;
+        if (!prepared.empty() && revision == version() && width == targetWidth && height == targetHeight) return;
+        try {
+            const int columns = backdrop.columns(), rows = backdrop.rows();
+            if (columns != sourceWidth || rows != sourceHeight || width != targetWidth || height != targetHeight) {
+                makeTaps(tapsX, width, columns);
+                makeTaps(tapsY, height, rows);
+                sourceWidth = columns;
+                sourceHeight = rows;
+                targetWidth = width;
+                targetHeight = height;
+            }
+            intermediate.resize(static_cast<size_t>(width) * rows);
+            prepared.resize(static_cast<size_t>(width) * height);
+            for (int y = 0; y < rows; ++y) {
+                const auto* source = backdrop.image().data() + static_cast<size_t>(y) * columns;
+                auto* out = intermediate.data() + static_cast<size_t>(y) * width;
+                for (int x = 0; x < width; ++x) {
+                    const auto& t = tapsX[x];
+                    out[x] = blend(source[t.index[0]], source[t.index[1]], source[t.index[2]], source[t.index[3]], t.weight);
+                }
+            }
+            for (int y = 0; y < height; ++y) {
+                const auto& t = tapsY[y];
+                const auto* a = intermediate.data() + static_cast<size_t>(t.index[0]) * width;
+                const auto* b = intermediate.data() + static_cast<size_t>(t.index[1]) * width;
+                const auto* c = intermediate.data() + static_cast<size_t>(t.index[2]) * width;
+                const auto* d = intermediate.data() + static_cast<size_t>(t.index[3]) * width;
+                auto* out = prepared.data() + static_cast<size_t>(y) * width;
+                for (int x = 0; x < width; ++x) out[x] = blend(a[x], b[x], c[x], d[x], t.weight);
+            }
+            revision = version();
+        } catch (...) {
+            prepared.clear();
+            sourceWidth = sourceHeight = targetWidth = targetHeight = 0;
+        }
+    }
+
     unsigned sample(int x, int y, int width, int height) const {
+        if (!prepared.empty() && revision == version() && width == targetWidth && height == targetHeight)
+            return prepared[static_cast<size_t>(y) * width + x];
         const int sx = std::clamp(static_cast<int>((2LL * x + 1) * backdrop.columns() * 128 / width) - 128,
             0, (backdrop.columns() - 1) * 256);
         const int sy = std::clamp(static_cast<int>((2LL * y + 1) * backdrop.rows() * 128 / height) - 128, 0, (backdrop.rows() - 1) * 256);
@@ -261,7 +335,38 @@ public:
     }
 
 private:
+    struct CubicTap { std::array<int, 4> index; std::array<unsigned, 4> weight; };
+
+    static void makeTaps(std::vector<CubicTap>& taps, int size, int samples) {
+        taps.resize(size);
+        for (int i = 0; i < size; ++i) {
+            const double point = (i + 0.5) * samples / size - 0.5;
+            const int center = static_cast<int>(std::floor(point));
+            const double t = point - center, u = 1 - t;
+            // Nonnegative cubic B-spline weights suppress grid boundaries without ringing.
+            const double w0 = u * u * u / 6;
+            const double w1 = (4 + t * t * (3 * t - 6)) / 6;
+            const double w3 = t * t * t / 6;
+            const unsigned a = static_cast<unsigned>(std::lround(256 * w0));
+            const unsigned ab = static_cast<unsigned>(std::lround(256 * (w0 + w1)));
+            const unsigned abc = static_cast<unsigned>(std::lround(256 * (1 - w3)));
+            for (int j = 0; j < 4; ++j) taps[i].index[j] = std::clamp(center + j - 1, 0, samples - 1);
+            taps[i].weight = {a, ab - a, abc - ab, 256 - abc};
+        }
+    }
+
+    static unsigned blend(unsigned a, unsigned b, unsigned c, unsigned d, const std::array<unsigned, 4>& w) {
+        constexpr unsigned rb = 0x00FF00FF, g = 0x0000FF00;
+        return 0xFF000000 |
+            ((((a & rb) * w[0] + (b & rb) * w[1] + (c & rb) * w[2] + (d & rb) * w[3]) >> 8) & rb) |
+            ((((a & g) * w[0] + (b & g) * w[1] + (c & g) * w[2] + (d & g) * w[3]) >> 8) & g);
+    }
+
     AsyncBackdrop backdrop;
+    std::vector<unsigned> intermediate, prepared;
+    std::vector<CubicTap> tapsX, tapsY;
+    int sourceWidth{}, sourceHeight{}, targetWidth{}, targetHeight{};
+    uint64_t revision{};
     bool running{};
 };
 }
