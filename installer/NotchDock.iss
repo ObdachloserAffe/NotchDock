@@ -24,6 +24,7 @@ CloseApplications=no
 RestartApplications=no
 OutputDir={#OutputPath}
 OutputBaseFilename=NotchDock-Setup-{#AppVersion}-x64
+SetupIconFile=..\NotchDock\src\notchdock.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

@@ -4,6 +4,8 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ## [Unreleased]
 
+## [0.1.4.0] - 2026-12-04
+
 ### Changed
 
 - Desktop-Uhr im Mond-Stil mit weit gesperrtem Wochentag, zentriertem Datum und 12-Stunden-Zeit. Lokal installiertes Anurati wird optional verwendet.
@@ -19,6 +21,7 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ### Added
 
+- NotchDock und der Installer verwenden ein eigenes App-Symbol.
 - Öffentliche und unbekannte Netze benötigen standardmäßig Zustimmung am PC. Der strenge Modus verwendet eine achtstellige PIN und endet nach einer Datei oder zwei Minuten. Handy-Uploads landen im Unterordner **Eingang** und filtern standardmäßig ausführbare und skriptfähige Dateitypen.
 - Der Handy-Transfer verwendet HTTPS mit eigenem Zertifikat pro Sitzung. Die Notch zeigt Fingerabdruck und vollständigen kopierbaren QR-Link.
 
@@ -48,5 +51,6 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 - Das Startmenü übernimmt die gewählte Farbpalette und Oberfläche und öffnet sich mittig über der Taskleiste.
 
-[Unreleased]: https://github.com/ObdachloserAffe/NotchDock/compare/v0.1.3.0...HEAD
+[Unreleased]: https://github.com/ObdachloserAffe/NotchDock/compare/v0.1.4.0...HEAD
+[0.1.4.0]: https://github.com/ObdachloserAffe/NotchDock/compare/v0.1.3.0...v0.1.4.0
 [0.1.3.0]: https://github.com/ObdachloserAffe/NotchDock/releases/tag/v0.1.3.0

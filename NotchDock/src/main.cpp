@@ -1774,6 +1774,7 @@ public:
         definition.hInstance = instance;
         definition.lpfnWndProc = dispatch;
         definition.lpszClassName = windowClass;
+        definition.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
         definition.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         if (!RegisterClassW(&definition)) return fail(L"Window registration failed.");
         WNDCLASSW widgetClass{};
