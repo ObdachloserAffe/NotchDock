@@ -238,7 +238,29 @@ int Settings::px(int value) const {
     return MulDiv(value, dpi ? dpi : 96, 96);
 }
 
+static RECT centeredSettingsBounds(UINT dpi) {
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY), &monitor)) return {};
+    const auto& work = monitor.rcWork;
+    const int w = MulDiv(width, dpi ? dpi : 96, 96);
+    const int h = MulDiv(height, dpi ? dpi : 96, 96);
+    const LONG x = work.left + (work.right - work.left - w) / 2;
+    const LONG y = work.top + (work.bottom - work.top - h) / 2;
+    return {x, y, x + w, y + h};
+}
+
+void Settings::centerWindow(UINT dpi) {
+    const auto bounds = centeredSettingsBounds(dpi);
+    RECT current{};
+    if (IsRectEmpty(&bounds) || (GetWindowRect(window, &current) && EqualRect(&bounds, &current))) return;
+    const bool alreadyCentering = std::exchange(centering, true);
+    SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                 bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    centering = alreadyCentering;
+}
+
 void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
+    const HWND foreground = GetForegroundWindow();
     if (!window) {
         WNDCLASSW definition{};
         definition.hInstance = instance;
@@ -248,19 +270,17 @@ void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
         if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
         owner = parent;
         changed = message;
-        MONITORINFO monitor{sizeof(monitor)};
-        if (!GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) return;
-        const auto& work = monitor.rcWork;
-        const int dpi = static_cast<int>(GetDpiForWindow(owner));
-        const int w = MulDiv(width, dpi ? dpi : 96, 96);
-        const int h = MulDiv(height, dpi ? dpi : 96, 96);
+        const auto bounds = centeredSettingsBounds(GetDpiForWindow(owner));
+        if (IsRectEmpty(&bounds)) return;
         const DWORD style = WS_EX_TOOLWINDOW | (values.surface == Appearance::Surface::Glass ? WS_EX_LAYERED : 0);
         window = CreateWindowExW(style, windowClass, L"NotchDock Einstellungen", WS_POPUP,
-            work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2,
-            w, h, owner, nullptr, instance, this);
+            bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+            owner, nullptr, instance, this);
         if (!window) return;
         shapeWindow();
     }
+    if (foreground != window) previousForeground = foreground;
+    centerWindow(GetDpiForWindow(window));
     SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     liveGlass->sync(window, (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) != 0);
     InvalidateRect(window, nullptr, FALSE);
@@ -271,7 +291,12 @@ void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
 void Settings::close() {
     editing = -1;
     feedback.clear();
-    if (window) DestroyWindow(window);
+    if (!window) return;
+    const HWND restore = std::exchange(previousForeground, nullptr);
+    // Give focus back while the settings window still owns the foreground.
+    if (GetForegroundWindow() == window && IsWindowVisible(restore) && !IsIconic(restore))
+        SetForegroundWindow(restore);
+    DestroyWindow(window);
 }
 
 void Settings::shapeWindow() {
@@ -601,39 +626,18 @@ void Settings::paint() {
         glass::Stop stops[5];
         glass::surfaceStops(background, stops);
         const bool hasBackdrop = liveGlass->ready(window);
-        const auto moveGrid = liveGlass->moveGrid(window, client.right, client.bottom);
-        const bool reproject = !moveGrid.x.empty();
-        const int cornerExtent = static_cast<int>(std::ceil(corner + border));
-        if (reproject && (moveTintSize.cx != client.right || moveTintSize.cy != client.bottom ||
-                          moveTintColor != background)) {
-            moveTint.resize(static_cast<size_t>(client.right) * client.bottom);
-            for (int y = 0; y < client.bottom; ++y) {
-                for (int x = 0; x < client.right; ++x) {
-                    moveTint[static_cast<size_t>(y) * client.right + x] = glass::pixel(stops,
-                        static_cast<float>(x), static_cast<float>(y), client.right * 0.25f,
-                        static_cast<float>(client.bottom));
-                }
-            }
-            moveTintSize = {client.right, client.bottom};
-            moveTintColor = background;
-        }
         for (int y = 0; y < client.bottom; ++y) {
             for (int x = 0; x < client.right; ++x) {
                 auto& pixel = frame.pixels[y * client.right + x];
                 const unsigned color = pixel & 0xFFFFFF;
-                const bool interior = reproject && x >= cornerExtent && x < client.right - cornerExtent &&
-                    y >= cornerExtent && y < client.bottom - cornerExtent;
-                const unsigned outer = interior ? 255 :
-                    glass::roundedCoverage(x, y, client.right, client.bottom, corner);
+                const unsigned outer = glass::roundedCoverage(x, y, client.right, client.bottom, corner);
                 if (!outer) { pixel = 0; continue; }
                 if (color == background) {
-                    pixel = reproject ? moveTint[static_cast<size_t>(y) * client.right + x] :
-                        glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
+                    pixel = glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
                         client.right * 0.25f, static_cast<float>(client.bottom));
                     if (hasBackdrop)
-                        pixel = glass::over(pixel, reproject ? liveGlass->sample(x, y, moveGrid) :
-                            liveGlass->sample(x, y, client.right, client.bottom));
-                    const unsigned inner = interior ? 255 : glass::roundedCoverage(x, y, client.right, client.bottom,
+                        pixel = glass::over(pixel, liveGlass->sample(x, y, client.right, client.bottom));
+                    const unsigned inner = glass::roundedCoverage(x, y, client.right, client.bottom,
                                                                  std::max(0.0f, corner - border), border);
                     if (inner < outer) {
                         const auto rim = glass::pixel(glass::rimStops, static_cast<float>(x),
@@ -676,26 +680,23 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == glass::WindowBackdrop::timer) { liveGlass->tick(window); return 0; }
         break;
-    case WM_ENTERSIZEMOVE:
-        liveGlass->beginMove(window);
-        break;
-    case WM_WINDOWPOSCHANGED:
-        if (!(reinterpret_cast<const WINDOWPOS*>(lp)->flags & SWP_NOMOVE)) liveGlass->move(window);
-        break;
-    case WM_EXITSIZEMOVE:
-        liveGlass->endMove(window);
-        break;
-    case glass::WindowBackdrop::sampleMessage:
-        liveGlass->sampleReady(window);
-        return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
-    case WM_NCHITTEST: {
-        POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (ScreenToClient(window, &point) && point.y >= 0 && point.y < px(36) && point.x < px(closeLeft))
-            return HTCAPTION;
-        return HTCLIENT;
-    }
+    case WM_NCHITTEST: return HTCLIENT;
+    case WM_SYSCOMMAND:
+        switch (wp & 0xFFF0) {
+        case SC_MOVE:
+        case SC_SIZE:
+        case SC_MAXIMIZE:
+        case SC_KEYMENU:
+        case SC_MOUSEMENU: return 0;
+        default: break;
+        }
+        break;
+    case WM_WINDOWPOSCHANGING:
+        if (!centering) reinterpret_cast<WINDOWPOS*>(lp)->flags |= SWP_NOMOVE | SWP_NOSIZE;
+        break;
+    case WM_CLOSE: close(); return 0;
     case WM_LBUTTONUP: pick(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)); return 0;
     case WM_SYSKEYDOWN:
     case WM_KEYDOWN:
@@ -714,17 +715,18 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
         if (wp == VK_ESCAPE) { close(); return 0; }
         break;
     case WM_DPICHANGED: {
-        const auto* position = reinterpret_cast<RECT*>(lp);
-        SetWindowPos(window, nullptr, position->left, position->top, position->right - position->left,
-                     position->bottom - position->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        centerWindow(HIWORD(wp));
         shapeWindow();
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     }
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        if (message == WM_DISPLAYCHANGE || wp == SPI_SETWORKAREA)
+            centerWindow(GetDpiForWindow(window));
+        break;
     case WM_NCDESTROY:
         liveGlass->sync(window, false);
-        std::vector<unsigned>().swap(moveTint);
-        moveTintSize = {};
         return DefWindowProcW(std::exchange(window, nullptr), message, wp, lp);
     default: break;
     }

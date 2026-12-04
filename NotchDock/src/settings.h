@@ -4,7 +4,6 @@
 #include <windows.h>
 #include <string>
 #include <memory>
-#include <vector>
 
 namespace glass { class WindowBackdrop; }
 
@@ -53,6 +52,7 @@ private:
     void pick(int x, int y);
     void changeReceiveFolder(bool reset);
     void shapeWindow();
+    void centerWindow(UINT dpi);
     void save() const;
     int selected(int row) const;
     int px(int value) const;
@@ -68,10 +68,9 @@ private:
     std::wstring uploadFolder;
     HWND window{};
     HWND owner{};
+    HWND previousForeground{};
+    bool centering{};
     UINT changed{};
     Appearance values;
     std::unique_ptr<glass::WindowBackdrop> liveGlass;
-    std::vector<unsigned> moveTint;
-    SIZE moveTintSize{};
-    unsigned moveTintColor{};
 };

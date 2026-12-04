@@ -25,6 +25,8 @@ Beim normalen Start übernimmt NotchDock die Haupt-Taskleiste. Beim Beenden kehr
 
 Der Startknopf in der NotchDock-Taskleiste und die Windows-Taste öffnen das Standard-Windows-Startmenü.
 
+Die Einstellungen öffnen sich fest zentriert auf dem Hauptmonitor. Schließen geht über **×** oder **Esc**. Beim Bearbeiten eines Tastenkürzels bricht **Esc** zuerst die Eingabe ab.
+
 Für ein **Update** führst du das neuere Setup aus. Zum **Deinstallieren** öffnest du in den Windows-Einstellungen die App-Liste und wählst bei **NotchDock** die Option **Deinstallieren**. Der zugehörige Autostart-Eintrag wird dabei entfernt.
 
 ## Netzwerk, Songtexte und Geräte

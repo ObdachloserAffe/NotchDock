@@ -4,9 +4,9 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ## [Unreleased]
 
-### Fixed
+### Changed
 
-- Der Glas-Hintergrund der Einstellungen folgt Fensterbewegungen mit einem am Monitor orientierten Takt. Zwischen zwei Abtastungen bleibt der sichtbare Desktop-Ausschnitt an seiner Bildschirmposition ausgerichtet.
+- Das Einstellungsfenster bleibt mittig auf dem Hauptmonitor. Der Glas-Hintergrund aktualisiert sich dort weiterhin live.
 
 ### Removed
 
