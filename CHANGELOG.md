@@ -6,6 +6,8 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ### Added
 
+- Lizenz hinzugefügt. NotchDock steht unter der MIT-Lizenz.
+
 - Windows-Build und Unit-Tests in GitHub Actions.
 
 ### Security
