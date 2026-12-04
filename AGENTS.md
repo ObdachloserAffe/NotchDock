@@ -114,7 +114,7 @@ Für einen signierten Payload die App-EXE vor dem Inno-Setup-Lauf signieren. Den
 
 ## Auf GitHub und dem Hauptrechner weiterarbeiten
 
-Das Repository ist privat. Für den Clone ist ein GitHub-Konto mit Zugriff nötig. Der Clone liefert den publizierten Commit. Vergleiche auf dem bisherigen Rechner `git status --short --branch` vor dem Wechsel und übertrage den geprüften Stand, sofern er dort noch lokal liegt. Die Registry, Empfangsdateien, Aufnahmen, Diagnoseprotokolle und Entwicklerpfade gehören nicht ins Repository. [NotchDock auf GitHub](https://github.com/ObdachloserAffe/NotchDock)
+Das Repository ist öffentlich. Der Clone liefert den publizierten Commit. Vergleiche auf dem bisherigen Rechner `git status --short --branch` vor dem Wechsel und übertrage den geprüften Stand, sofern er dort noch lokal liegt. Die Registry, Empfangsdateien, Aufnahmen, Diagnoseprotokolle und Entwicklerpfade gehören nicht ins Repository. [NotchDock auf GitHub](https://github.com/ObdachloserAffe/NotchDock)
 
 ```powershell
 git clone https://github.com/ObdachloserAffe/NotchDock.git

@@ -11,6 +11,10 @@ NotchDock bündelt Medien, Dateien und Schnellzugriffe in einer interaktiven Lei
 - **Launcher und Aufnahme** mit eigenen App-Verknüpfungen, Screenshots, Ausschnitten und MP4-Bildschirmaufnahme mit Mauszeiger.
 - **Darstellung und Fensterwechsel** mit Vollfarbe oder Live-Glas, optionaler Ersatz-Taskleiste, wählbaren Alt+Tab-Animationen und einer Spielleiste für randloses Vollbild.
 
+## Screenshots
+
+Screenshots folgen.
+
 ## Installation und Start
 
 1. Lade die Datei `NotchDock-Setup-<Version>-x64.exe` herunter und führe sie aus. Startmenü-Verknüpfung, Desktop-Verknüpfung und Autostart sind optional. [NotchDock herunterladen](https://github.com/ObdachloserAffe/NotchDock/releases/latest)
