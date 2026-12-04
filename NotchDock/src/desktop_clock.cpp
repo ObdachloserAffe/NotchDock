@@ -1,4 +1,5 @@
 #include "desktop_clock.h"
+#include "clock_letter_paths.h"
 
 #include <dwrite_1.h>
 #include <wrl/client.h>
@@ -45,15 +46,6 @@ float atCapHeight(const Font& font) {
         dayHeight * metrics.designUnitsPerEm / metrics.capHeight : dayHeight / 0.7f;
 }
 
-std::wstring uppercaseDateField(const SYSTEMTIME& now, PCWSTR pattern) {
-    wchar_t field[128]{}, upper[256]{};
-    int count = GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &now, pattern, field, ARRAYSIZE(field), nullptr);
-    if (!count) count = GetDateFormatEx(L"en-US", 0, &now, pattern, field, ARRAYSIZE(field), nullptr);
-    if (count > 1 && LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_UPPERCASE, field, -1,
-                                   upper, ARRAYSIZE(upper), nullptr, nullptr, 0)) return upper;
-    return field;
-}
-
 struct TextRun {
     ComPtr<IDWriteTextLayout> layout;
     float width{}, baseline{};
@@ -84,60 +76,40 @@ TextRun layout(IDWriteFactory& factory, IDWriteFontCollection* collection, std::
 }
 
 struct DayPiece {
-    std::span<const Segment> lines;
+    ComPtr<ID2D1PathGeometry> path;
     TextRun text;
-    float width{};
+    float x{};
 };
 
-struct Character { wchar_t unit; UINT32 scalar; size_t length; };
-
-Character characterAt(std::wstring_view word, size_t i) {
-    const wchar_t unit = word[i];
-    if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < word.size() &&
-        word[i + 1] >= 0xDC00 && word[i + 1] <= 0xDFFF) {
-        const auto high = static_cast<UINT32>(unit - 0xD800);
-        const auto low = static_cast<UINT32>(word[i + 1] - 0xDC00);
-        return {unit, 0x10000 + (high << 10) + low, 2};
-    }
-    return {unit, unit, 1};
-}
-
-std::vector<DayPiece> layoutDay(IDWriteFactory& factory, IDWriteFontCollection* collection,
-                               std::wstring_view word, const Font& installed, const Font& segoe) {
+struct DayLine {
     std::vector<DayPiece> pieces;
-    for (size_t i = 0; i < word.size();) {
-        const auto ch = characterAt(word, i);
-        const auto vector = ch.length == 1 ? strokes(ch.unit) : std::span<const Segment>{};
-        if (covers(installed, ch.scalar)) {
-            auto text = layout(factory, collection, word.substr(i, ch.length), installed.family,
+    float advance{};
+};
+
+DayLine layoutDay(ID2D1Factory& drawing, IDWriteFactory& factory, IDWriteFontCollection* collection,
+                  std::wstring_view word, const Font& installed) {
+    DayLine day;
+    for (size_t i = 0; i < word.size(); ++i) {
+        const wchar_t letter = word[i];
+        if (i) day.advance += dayHeight * letterGap(word[i - 1], letter);
+        if (covers(installed, letter)) {
+            auto text = layout(factory, collection, word.substr(i, 1), installed.family,
                                DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, atCapHeight(installed), 0);
             if (text.layout) {
                 const auto advance = text.width;
-                pieces.push_back({{}, std::move(text), advance});
-                i += ch.length;
+                day.pieces.push_back({{}, std::move(text), day.advance});
+                day.advance += advance;
                 continue;
             }
         }
-        if (!vector.empty()) {
-            pieces.push_back({vector, {}, dayWidth});
-            i += ch.length;
-            continue;
-        }
-        // Keep adjacent system-font characters together for contextual shaping.
-        const size_t start = i;
-        i += ch.length;
-        while (i < word.size()) {
-            const auto next = characterAt(word, i);
-            if (covers(installed, next.scalar) || (next.length == 1 && !strokes(next.unit).empty())) break;
-            i += next.length;
-        }
-        auto text = layout(factory, collection, word.substr(start, i - start), systemFamily, DWRITE_FONT_WEIGHT_LIGHT,
-                           DWRITE_FONT_STRETCH_NORMAL, atCapHeight(segoe), dayGap);
-        if (!text.layout) return {};
-        const auto advance = text.width;
-        pieces.push_back({{}, std::move(text), advance});
+        const auto* glyph = findGlyph(letter);
+        if (!glyph) return {};
+        auto path = makePath(drawing, *glyph, dayHeight);
+        if (!path) return {};
+        day.pieces.push_back({std::move(path), {}, day.advance});
+        day.advance += glyph->advance * dayHeight;
     }
-    return pieces;
+    return day;
 }
 
 }
@@ -156,7 +128,6 @@ bool draw(ID2D1Factory& factory, IDWriteFactory& textFactory, ID2D1RenderTarget&
     ComPtr<IDWriteFontCollection> collection;
     textFactory.GetSystemFontCollection(collection.GetAddressOf(), TRUE);
     const auto installed = findFont(collection.Get(), anurati, DWRITE_FONT_WEIGHT_NORMAL);
-    const auto segoe = findFont(collection.Get(), systemFamily, DWRITE_FONT_WEIGHT_LIGHT);
     const auto bahn = findFont(collection.Get(), detailFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                               DWRITE_FONT_STRETCH_SEMI_CONDENSED);
     const auto details = [&](std::wstring_view value, float em) {
@@ -166,16 +137,12 @@ bool draw(ID2D1Factory& factory, IDWriteFactory& textFactory, ID2D1RenderTarget&
             DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STRETCH_NORMAL, em, detailTracking * em);
         return run;
     };
-    const auto day = layoutDay(textFactory, collection.Get(), uppercaseDateField(now, L"dddd"), installed, segoe);
-    const auto date = details(formatDate(now.wDay, uppercaseDateField(now, L"MMMM"), now.wYear), dateEm);
+    const auto day = layoutDay(factory, textFactory, collection.Get(), weekdayName(now.wDayOfWeek), installed);
+    const auto date = details(formatDate(now.wDay, now.wMonth, now.wYear), dateEm);
     const auto time = details(formatTime(now.wHour, now.wMinute), timeEm);
-    ComPtr<ID2D1StrokeStyle> round;
-    const auto style = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND);
-    if (day.empty() || !date.layout || !time.layout ||
-        FAILED(factory.CreateStrokeStyle(style, nullptr, 0, round.GetAddressOf()))) return false;
+    const auto stroke = makeStroke(factory, clockStyle.cap);
+    if (day.pieces.empty() || !date.layout || !time.layout || !stroke) return false;
 
-    float dayAdvance = dayGap * static_cast<float>(day.size() - 1);
-    for (const auto& piece : day) dayAdvance += piece.width;
     const float dpiScale = static_cast<float>(dpi) / 96.0f;
     const auto place = [&](float advance, float dx) {
         const float fit = std::min(1.0f, (width - 2 * sideInset) / std::max(advance, 1.0f));
@@ -188,15 +155,17 @@ bool draw(ID2D1Factory& factory, IDWriteFactory& textFactory, ID2D1RenderTarget&
     };
     const auto layer = [&](float dx, float dy, D2D1_COLOR_F color) {
         brush.SetColor(color);
-        place(dayAdvance, dx);
-        float x{};
-        for (const auto& piece : day) {
-            if (piece.text.layout) drawText(piece.text, x, dayTop + dayHeight + dy);
-            for (const auto& line : piece.lines)
-                target.DrawLine({x + line.x1 * dayWidth, dayTop + dy + line.y1 * dayHeight},
-                                {x + line.x2 * dayWidth, dayTop + dy + line.y2 * dayHeight},
-                                &brush, dayStroke, round.Get());
-            x += piece.width + dayGap;
+        place(day.advance, dx);
+        D2D1_MATRIX_3X2_F row{};
+        target.GetTransform(&row);
+        for (const auto& piece : day.pieces) {
+            if (piece.text.layout) {
+                drawText(piece.text, piece.x, dayTop + dayHeight + dy);
+            } else {
+                target.SetTransform(D2D1::Matrix3x2F::Translation(piece.x, dayTop + dy) * row);
+                target.DrawGeometry(piece.path.Get(), &brush, clockStyle.stroke, stroke.Get());
+                target.SetTransform(row);
+            }
         }
         place(date.width, dx);
         drawText(date, 0, dateBaseline + dy);
@@ -206,9 +175,7 @@ bool draw(ID2D1Factory& factory, IDWriteFactory& textFactory, ID2D1RenderTarget&
 
     target.BeginDraw();
     target.Clear(D2D1::ColorF(0, 0.0f));
-    layer(-1, 1, D2D1::ColorF(0, 0.12f));
-    layer(1, 2, D2D1::ColorF(0, 0.18f));
-    layer(0, 1, D2D1::ColorF(0, 0.30f));
+    for (const auto& shadow : clockShadow) layer(shadow.x, shadow.y, D2D1::ColorF(0, shadow.opacity));
     layer(0, 0, D2D1::ColorF(0xFFFFFF));
     target.SetTransform(D2D1::Matrix3x2F::Identity());
     return true;

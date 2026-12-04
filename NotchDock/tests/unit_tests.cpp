@@ -10,26 +10,114 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <numbers>
 
-TEST_CASE("Desktop clock formats dates and twelve-hour times") {
+TEST_CASE("Desktop clock always formats weekdays, dates and times in English") {
     using namespace desktop_clock;
-    CHECK(formatDate(4, L"DECEMBER", 2026) == L"4 DECEMBER, 2026.");
-    CHECK(formatDate(14, L"SEPTEMBER", 2018) == L"14 SEPTEMBER, 2018.");
+    CHECK(weekdayName(0) == L"SUNDAY");
+    CHECK(weekdayName(4) == L"THURSDAY");
+    CHECK(weekdayName(7).empty());
+    CHECK(formatDate(4, 12, 2026) == L"4 DECEMBER, 2026.");
+    CHECK(formatDate(14, 9, 2018) == L"14 SEPTEMBER, 2018.");
+    CHECK(formatDate(1, 0, 2026).empty());
+    CHECK(formatDate(1, 13, 2026).empty());
     CHECK(formatTime(11, 14) == L"- 11:14 AM -");
     CHECK(formatTime(21, 5) == L"- 9:05 PM -");
     CHECK(formatTime(0, 0) == L"- 12:00 AM -");
     CHECK(formatTime(12, 0) == L"- 12:00 PM -");
 }
 
-TEST_CASE("Desktop clock draws every English and German weekday") {
-    constexpr std::wstring_view weekdays[]{
-        L"MONDAY", L"TUESDAY", L"WEDNESDAY", L"THURSDAY", L"FRIDAY", L"SATURDAY", L"SUNDAY",
-        L"MONTAG", L"DIENSTAG", L"MITTWOCH", L"DONNERSTAG", L"FREITAG", L"SAMSTAG", L"SONNTAG"
-    };
-    for (const auto weekday : weekdays) {
-        CHECK(std::ranges::all_of(weekday, [](wchar_t letter) { return !desktop_clock::strokes(letter).empty(); }));
+TEST_CASE("Desktop clock covers exactly the letters of all seven weekdays") {
+    using namespace desktop_clock;
+    constexpr std::wstring_view required = L"ADEFHIMNORSTUWY";
+    for (const auto cap : {EndCap::Round, EndCap::Flat}) {
+        for (const auto word : weekdays) {
+            CHECK(std::ranges::all_of(word, [cap](wchar_t letter) { return findGlyph(letter, cap) != nullptr; }));
+            for (size_t i = 1; i < word.size(); ++i)
+                CHECK(letterGap(word[i-1], word[i]) > clockStyle.stroke / dayHeight);
+        }
+        for (const auto letter : required) CHECK(findGlyph(letter, cap) != nullptr);
+        for (const auto& glyph : cap == EndCap::Round ? glyphs : flatGlyphs)
+            CHECK(required.find(glyph.letter) != required.npos);
     }
-    CHECK(desktop_clock::strokes(L'\u00C9').empty());
+    CHECK(glyphs.size() == required.size());
+    CHECK(findGlyph(L'C') == nullptr);
+}
+
+namespace {
+
+constexpr float geometryTolerance = 0.0001f;
+
+desktop_clock::Point sampleStroke(const desktop_clock::Segment& segment, float fraction) {
+    using namespace desktop_clock;
+    if (fraction == 0) return segment.from;
+    if (fraction == 1) return segment.to;
+    if (segment.kind == SegmentKind::Line)
+        return {std::lerp(segment.from.x, segment.to.x, fraction), std::lerp(segment.from.y, segment.to.y, fraction)};
+    const Point center{(segment.from.x + segment.to.x) / 2, (segment.from.y + segment.to.y) / 2};
+    const float sweep = segment.kind == SegmentKind::Clockwise ? 1 : -1;
+    const auto angle = std::atan2(segment.from.y - center.y, segment.from.x - center.x) +
+        sweep * std::numbers::pi_v<float> * fraction;
+    return {center.x + segment.radius * std::cos(angle), center.y + segment.radius * std::sin(angle)};
+}
+
+float orientation(desktop_clock::Point a, desktop_clock::Point b, desktop_clock::Point c) {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+bool unintendedIntersection(desktop_clock::Point a, desktop_clock::Point b,
+                            desktop_clock::Point c, desktop_clock::Point d) {
+    const float ac = orientation(a, b, c), ad = orientation(a, b, d);
+    const float ca = orientation(c, d, a), cb = orientation(c, d, b);
+    const auto opposite = [](float x, float y) {
+        return (x < -geometryTolerance && y > geometryTolerance) || (y < -geometryTolerance && x > geometryTolerance);
+    };
+    if (opposite(ac, ad) && opposite(ca, cb)) return true;
+    if (std::max({std::abs(ac), std::abs(ad), std::abs(ca), std::abs(cb)}) > geometryTolerance) return false;
+    const auto overlap = [](float p, float q, float r, float s) {
+        return std::min(std::max(p, q), std::max(r, s)) - std::max(std::min(p, q), std::min(r, s));
+    };
+    return overlap(a.x,b.x,c.x,d.x) > geometryTolerance || overlap(a.y,b.y,c.y,d.y) > geometryTolerance;
+}
+
+}
+
+TEST_CASE("Clock strokes stay on their grid and meet only at intentional joins") {
+    using namespace desktop_clock;
+    for (const auto cap : {EndCap::Round, EndCap::Flat}) {
+        for (const auto& glyph : cap == EndCap::Round ? glyphs : flatGlyphs) {
+            CAPTURE(glyph.letter);
+            for (size_t i = 0; i < glyph.count; ++i) {
+                const auto& segment = glyph.segments[i];
+                const int samples = segment.kind == SegmentKind::Line ? 1 : 24;
+                CHECK(segment.from != segment.to);
+                if (samples > 1)
+                    CHECK(std::hypot(segment.to.x - segment.from.x, segment.to.y - segment.from.y)
+                          == doctest::Approx(2 * segment.radius));
+                else
+                    CHECK((segment.from.x == segment.to.x || segment.from.y == segment.to.y ||
+                           std::abs(segment.to.x - segment.from.x) == doctest::Approx(std::abs(segment.to.y - segment.from.y))));
+                for (int step = 0; step <= samples; ++step) {
+                    const auto p = sampleStroke(segment, step / static_cast<float>(samples));
+                    CHECK((p.x >= -geometryTolerance && p.x <= glyph.advance + geometryTolerance &&
+                           p.y >= -geometryTolerance && p.y <= 1 + geometryTolerance));
+                }
+                for (size_t j = i + 1; j < glyph.count; ++j) {
+                    const auto& other = glyph.segments[j];
+                    const int steps = other.kind == SegmentKind::Line ? 1 : 24;
+                    bool overlap = false;
+                    for (int k = 0; k < samples && !overlap; ++k)
+                        for (int l = 0; l < steps && !overlap; ++l)
+                            overlap = unintendedIntersection(sampleStroke(segment, k / static_cast<float>(samples)),
+                                sampleStroke(segment, (k + 1) / static_cast<float>(samples)),
+                                sampleStroke(other, l / static_cast<float>(steps)),
+                                sampleStroke(other, (l + 1) / static_cast<float>(steps)));
+                    CHECK_FALSE(overlap);
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE("Upload names decode UTF-8 and replace forbidden characters") {
