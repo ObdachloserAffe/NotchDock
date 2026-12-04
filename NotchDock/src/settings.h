@@ -37,6 +37,7 @@ public:
     void load();
     void open(HINSTANCE instance, HWND owner, UINT changed);
     void close();
+    void refreshClockFont();
     void registerShortcuts(HWND window);
     void unregisterShortcuts();
     bool matchesShortcut(int action, WPARAM id) const {
@@ -52,6 +53,7 @@ private:
     void paint();
     void pick(int x, int y);
     void changeReceiveFolder(bool reset);
+    void activateClockControl(int index);
     void shapeWindow();
     void centerWindow(UINT dpi);
     int shadowPadding(UINT dpi) const;
@@ -67,6 +69,7 @@ private:
     int editing{-1};
     bool clockEnabled{};
     bool clockUsesAnurati{};
+    int clockFocus{-1};
     std::wstring feedback;
     std::wstring uploadFolder;
     HWND window{};

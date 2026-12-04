@@ -3108,6 +3108,9 @@ private:
             queueLayout();
             return 0;
         case WM_FONTCHANGE:
+            settings.refreshClockFont();
+            refreshDesktopClock();
+            return 0;
         case WM_TIMECHANGE:
         case WM_SETTINGCHANGE:
             refreshDesktopClock();

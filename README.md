@@ -11,7 +11,7 @@ NotchDock bündelt Medien, Dateien und Schnellzugriffe in einer interaktiven Lei
 - **Launcher und Aufnahme** mit eigenen App-Verknüpfungen, Screenshots, Ausschnitten und MP4-Bildschirmaufnahme mit Mauszeiger.
 - **Darstellung und Fensterwechsel** mit Vollfarbe oder Live-Glas, optionaler Ersatz-Taskleiste, wählbaren Alt+Tab-Animationen und einer Spielleiste für randloses Vollbild.
 
-Optional nutzt der Wochentag der Desktop-Uhr die Systemschrift **Anurati**, falls sie installiert ist. Die Schrift ist nur für die persönliche Nutzung kostenlos verfügbar. NotchDock liefert keine Schriftdatei mit. [Bezug bei Emmeran Richard](https://www.behance.net/gallery/33704618/ANURATI-Free-Font)
+Optional nutzt der Wochentag der Desktop-Uhr die Systemschrift **Anurati**. Fehlt sie, findest du unter **Einstellungen → Desktop-Uhr** die Schaltflächen **Schrift beziehen** und **Schriftarten öffnen**. Anurati ist nur für den persönlichen Gebrauch kostenlos. Download und Installation erfolgen durch dich. Sobald Windows die Schriftänderung meldet, wechseln Anzeige und Uhr ohne Neustart. [Website von Emmeran Richard](https://www.emmeranrichard.fr)
 
 ## Screenshots
 

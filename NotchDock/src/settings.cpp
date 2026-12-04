@@ -4,6 +4,7 @@
 #include "glass_backdrop.h"
 
 #include <windowsx.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -21,6 +22,15 @@ constexpr int sidebarTop = 53;
 constexpr int sidebarStep = 36;
 constexpr int rowHeight = 70;
 constexpr int firstRow = 49;
+constexpr wchar_t anuratiWebsite[] = L"https://www.emmeranrichard.fr";
+constexpr wchar_t windowsFonts[] = L"ms-settings:fonts";
+constexpr RECT clockControls[]{
+    {contentLeft, 84, contentLeft + 197, 110},
+    {contentLeft, 150, contentLeft + 160, 179},
+    {contentLeft + 170, 150, contentLeft + 342, 179}
+};
+constexpr wchar_t fontHint[] =
+    L"Anurati ist nur f\u00FCr den pers\u00F6nlichen Gebrauch kostenlos. Download und Installation erfolgen durch dich.";
 constexpr UINT_PTR openingTimer = 32;
 constexpr UINT openingFrameMs = 16;
 constexpr auto openingDuration = std::chrono::milliseconds(190);
@@ -273,7 +283,7 @@ int Settings::shadowPadding(UINT dpi) const {
 
 void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
     const HWND foreground = GetForegroundWindow();
-    clockUsesAnurati = desktop_clock::hasAnurati();
+    refreshClockFont();
     const bool created = !window;
     if (!window) {
         WNDCLASSW definition{};
@@ -310,6 +320,7 @@ void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
 
 void Settings::close() {
     editing = -1;
+    clockFocus = -1;
     feedback.clear();
     if (!window) return;
     const HWND restore = std::exchange(previousForeground, nullptr);
@@ -317,6 +328,35 @@ void Settings::close() {
     if (GetForegroundWindow() == window && IsWindowVisible(restore) && !IsIconic(restore))
         SetForegroundWindow(restore);
     DestroyWindow(window);
+}
+
+void Settings::refreshClockFont() {
+    const bool installed = desktop_clock::hasAnurati();
+    if (clockUsesAnurati == installed) return;
+    clockUsesAnurati = installed;
+    if (installed && clockFocus > 0) clockFocus = 0;
+    if (section == 2) {
+        feedback.clear();
+        if (window) InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
+void Settings::activateClockControl(int index) {
+    if (index < 0 || index >= (clockUsesAnurati ? 1 : static_cast<int>(ARRAYSIZE(clockControls)))) return;
+    clockFocus = index;
+    feedback.clear();
+    if (index == 0) {
+        clockEnabled = !clockEnabled;
+        save();
+        if (owner) PostMessageW(owner, changed, 0, 0);
+    } else {
+        const auto result = ShellExecuteW(window, L"open", index == 1 ? anuratiWebsite : windowsFonts,
+                                          nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32)
+            feedback = index == 1 ? L"Die Website konnte nicht ge\u00F6ffnet werden." :
+                                   L"Die Windows-Schriftarten konnten nicht ge\u00F6ffnet werden.";
+    }
+    InvalidateRect(window, nullptr, FALSE);
 }
 
 void Settings::shapeWindow() {
@@ -388,6 +428,7 @@ void Settings::pick(int x, int y) {
             if (y >= px(top) && y < px(top + 30)) {
                 section = i;
                 editing = -1;
+                clockFocus = -1;
                 feedback.clear();
                 InvalidateRect(window, nullptr, FALSE);
                 return;
@@ -406,11 +447,13 @@ void Settings::pick(int x, int y) {
         return;
     }
     if (section == 2) {
-        if (x >= px(contentLeft) && x < px(contentLeft + 197) && y >= px(84) && y < px(110)) {
-            clockEnabled = !clockEnabled;
-            save();
-            InvalidateRect(window, nullptr, FALSE);
-            if (owner) PostMessageW(owner, changed, 0, 0);
+        const int count = clockUsesAnurati ? 1 : static_cast<int>(ARRAYSIZE(clockControls));
+        for (int i = 0; i < count; ++i) {
+            const auto& box = clockControls[i];
+            if (x >= px(box.left) && x < px(box.right) && y >= px(box.top) && y < px(box.bottom)) {
+                activateClockControl(i);
+                break;
+            }
         }
         return;
     }
@@ -565,9 +608,9 @@ void Settings::paint() {
         return glass::over(glass::coverage(background | 0xFF000000, alpha), tint);
     };
     const auto text = [&](PCWSTR value, int left, int top, int right, int bottom, COLORREF color,
-                          bool bold = false, bool center = false) {
+                          bool bold = false, bool center = false, HFONT overrideFont = nullptr) {
         RECT target{px(left), px(top), px(right), px(bottom)};
-        SelectObject(dc, bold ? heading : body);
+        SelectObject(dc, overrideFont ? overrideFont : bold ? heading : body);
         if (hasBackdrop && (color == white || color == muted) && *value) {
             SIZE textSize{};
             GetTextExtentPoint32W(dc, value, lstrlenW(value), &textSize);
@@ -639,13 +682,30 @@ void Settings::paint() {
     }
     if (section == 2) {
         text(L"Desktop-Uhr", contentLeft, 53, width - 18, 77, white, true);
-        rounded(contentLeft, 84, contentLeft + 197, 110, 13, rgb(clockEnabled ? accent : mixColor(background, accent, 12)));
-        text(clockEnabled ? L"Desktop-Uhr ausblenden" : L"Desktop-Uhr einblenden",
-             contentLeft, 84, contentLeft + 197, 110,
-             controlInk(clockEnabled ? accent : mixColor(background, accent, 12),
-                        clockEnabled ? rgb(background) : white), false, true);
+        const auto button = [&](int index, PCWSTR label, unsigned fill, COLORREF fallback) {
+            const auto& box = clockControls[index];
+            if (clockFocus == index && GetFocus() == window) {
+                // Two tones keep the focus outline visible against both the button and the backdrop.
+                rounded(box.left - 3, box.top - 3, box.right + 3, box.bottom + 3, 15, RGB(0, 0, 0));
+                rounded(box.left - 2, box.top - 2, box.right + 2, box.bottom + 2, 14, RGB(255, 255, 255));
+            }
+            rounded(box.left, box.top, box.right, box.bottom, 13, rgb(fill));
+            text(label, box.left, box.top, box.right, box.bottom, controlInk(fill, fallback), false, true);
+        };
+        const auto idleFill = mixColor(background, accent, 12);
+        button(0, clockEnabled ? L"Desktop-Uhr ausblenden" : L"Desktop-Uhr einblenden",
+               clockEnabled ? accent : idleFill, clockEnabled ? rgb(background) : white);
         text(clockUsesAnurati ? L"Schrift: Anurati (installiert)" : L"Schrift: Standard",
              contentLeft, 117, width - 18, 141, muted);
+        if (!clockUsesAnurati) {
+            button(1, L"Schrift beziehen", idleFill, white);
+            button(2, L"Schriftarten \u00F6ffnen", idleFill, white);
+            const auto hintFont = font(10, FW_NORMAL);
+            text(fontHint, contentLeft, 188, width - 18, 209, muted, false, false, hintFont);
+            SelectObject(dc, body);
+            if (hintFont) DeleteObject(hintFont);
+            text(feedback.c_str(), contentLeft, 211, width - 18, 233, white);
+        }
     }
     if (section == systemSection) {
         const auto drawSwitch = [&](int top, bool enabled) {
@@ -802,8 +862,8 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
         break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
-    case WM_FONTCHANGE:
-        clockUsesAnurati = desktop_clock::hasAnurati();
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
         if (section == 2) InvalidateRect(window, nullptr, FALSE);
         break;
     case WM_NCHITTEST: {
@@ -845,6 +905,20 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == VK_ESCAPE) { close(); return 0; }
+        if (message == WM_KEYDOWN && section == 2) {
+            if (wp == VK_TAB) {
+                const int count = clockUsesAnurati ? 1 : static_cast<int>(ARRAYSIZE(clockControls));
+                const bool back = GetKeyState(VK_SHIFT) < 0;
+                clockFocus = clockFocus < 0 ? (back ? count - 1 : 0) :
+                    (clockFocus + (back ? count - 1 : 1)) % count;
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+            if ((wp == VK_RETURN || wp == VK_SPACE) && clockFocus >= 0) {
+                if (!(lp & (1L << 30))) activateClockControl(clockFocus);
+                return 0;
+            }
+        }
         break;
     case WM_DPICHANGED: {
         centerWindow(HIWORD(wp));

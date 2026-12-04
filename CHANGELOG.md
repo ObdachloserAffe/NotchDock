@@ -19,6 +19,8 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ### Added
 
+- Die Desktop-Uhr bietet bei fehlender Anurati-Schrift Links zur Website des Autors und zu den Windows-Schriftarten. Schriftänderungen aktualisieren Status und Uhr ohne Neustart, sobald Windows sie meldet.
+
 - Lizenz hinzugefügt. NotchDock steht unter der MIT-Lizenz.
 
 - Windows-Build und Unit-Tests in GitHub Actions.
