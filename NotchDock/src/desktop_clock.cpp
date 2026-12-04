@@ -76,7 +76,7 @@ TextRun layout(IDWriteFactory& factory, IDWriteFontCollection* collection, std::
 }
 
 struct DayPiece {
-    ComPtr<ID2D1PathGeometry> path;
+    ComPtr<ID2D1TransformedGeometry> path;
     TextRun text;
     float x{};
 };
@@ -107,7 +107,7 @@ DayLine layoutDay(ID2D1Factory& drawing, IDWriteFactory& factory, IDWriteFontCol
         auto path = makePath(drawing, *glyph, dayHeight);
         if (!path) return {};
         day.pieces.push_back({std::move(path), {}, day.advance});
-        day.advance += glyph->advance * dayHeight;
+        day.advance += glyph->advance * dayHeight * clockStyle.widthScale;
     }
     return day;
 }

@@ -19,6 +19,7 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ### Added
 
+- Die Wochentage der Desktop-Uhr verwenden eine kräftigere geometrische Strichschrift mit flachen Enden und sichtbaren Stencil-Lücken.
 - Die Desktop-Uhr zeigt Wochentag und Monat immer auf Englisch. Die eigene geometrische Strichschrift verwendet Linien, Kreisbögen und abgestimmte Buchstabenabstände.
 - Die Desktop-Uhr bietet bei fehlender Anurati-Schrift Links zur Website des Autors und zu den Windows-Schriftarten. Schriftänderungen aktualisieren Status und Uhr ohne Neustart, sobald Windows sie meldet.
 

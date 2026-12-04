@@ -31,14 +31,23 @@ TEST_CASE("Desktop clock always formats weekdays, dates and times in English") {
 TEST_CASE("Desktop clock covers exactly the letters of all seven weekdays") {
     using namespace desktop_clock;
     constexpr std::wstring_view required = L"ADEFHIMNORSTUWY";
-    for (const auto cap : {EndCap::Round, EndCap::Flat}) {
+    for (const auto style : {clockStyle, boldStyle}) {
+        const auto table = makeGlyphs(style);
         for (const auto word : weekdays) {
-            CHECK(std::ranges::all_of(word, [cap](wchar_t letter) { return findGlyph(letter, cap) != nullptr; }));
-            for (size_t i = 1; i < word.size(); ++i)
-                CHECK(letterGap(word[i-1], word[i]) > clockStyle.stroke / dayHeight);
+            CHECK(std::ranges::all_of(word, [&table](wchar_t letter) { return findGlyph(letter, table) != nullptr; }));
+            float advance{};
+            for (size_t i = 0; i < word.size(); ++i) {
+                if (const auto* glyph = findGlyph(word[i], table)) advance += glyph->advance * style.widthScale;
+                if (i) {
+                    const float gap = letterGap(word[i-1], word[i], style);
+                    CHECK(gap > style.stroke / dayHeight);
+                    advance += gap;
+                }
+            }
+            CHECK(advance * dayHeight <= width - 24);
         }
-        for (const auto letter : required) CHECK(findGlyph(letter, cap) != nullptr);
-        for (const auto& glyph : cap == EndCap::Round ? glyphs : flatGlyphs)
+        for (const auto letter : required) CHECK(findGlyph(letter, table) != nullptr);
+        for (const auto& glyph : table)
             CHECK(required.find(glyph.letter) != required.npos);
     }
     CHECK(glyphs.size() == required.size());
@@ -83,10 +92,26 @@ bool unintendedIntersection(desktop_clock::Point a, desktop_clock::Point b,
 
 }
 
+TEST_CASE("Clock stencil gaps stay open at the target width and stroke") {
+    using namespace desktop_clock;
+    for (const auto style : {clockStyle, boldStyle}) {
+        const auto table = makeGlyphs(style);
+        const auto expected = doctest::Approx(style.stroke * style.gapInStrokes);
+        const auto& d = findGlyph(L'D', table)->segments;
+        const auto& s = findGlyph(L'S', table)->segments;
+        const auto& u = findGlyph(L'U', table)->segments;
+        CHECK((d[2].from.x - d[1].to.x) * dayHeight * style.widthScale == expected);
+        CHECK((s[0].from.x - s[1].from.x) * dayHeight * style.widthScale == expected);
+        CHECK((u[1].from.y - u[0].to.y) * dayHeight == expected);
+    }
+}
+
 TEST_CASE("Clock strokes stay on their grid and meet only at intentional joins") {
     using namespace desktop_clock;
-    for (const auto cap : {EndCap::Round, EndCap::Flat}) {
-        for (const auto& glyph : cap == EndCap::Round ? glyphs : flatGlyphs) {
+    for (const auto style : {clockStyle, boldStyle, LetterStyle{clockStyle.stroke, clockStyle.gapInStrokes,
+                                                               clockStyle.tracking, clockStyle.widthScale, EndCap::Round}}) {
+        const auto table = makeGlyphs(style);
+        for (const auto& glyph : table) {
             CAPTURE(glyph.letter);
             for (size_t i = 0; i < glyph.count; ++i) {
                 const auto& segment = glyph.segments[i];

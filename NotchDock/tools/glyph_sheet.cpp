@@ -10,29 +10,29 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 using namespace desktop_clock;
-constexpr int panelWidth = 3040, headerHeight = 75, rowHeight = 264;
+constexpr int panelWidth = 2440, headerHeight = 75, rowHeight = 264;
 constexpr int sheetWidth = 2 * panelWidth;
-constexpr int sheetHeight = headerHeight + static_cast<int>(std::size(weekdays)) * rowHeight;
+constexpr int panelHeight = headerHeight + static_cast<int>(std::size(weekdays)) * rowHeight;
+constexpr int sheetHeight = 2 * panelHeight;
 constexpr float posterSize = 160;
-constexpr EndCap sampleCaps[]{EndCap::Round, EndCap::Round, EndCap::Flat, EndCap::Flat};
-constexpr float sampleSizes[]{dayHeight, dayHeight * 1.5f, dayHeight, dayHeight * 1.5f};
-constexpr PCWSTR sampleLabels[]{L"100% ROUND", L"150% ROUND", L"100% FLAT", L"150% FLAT"};
+constexpr float sampleSizes[]{dayHeight, dayHeight * 1.5f};
+constexpr PCWSTR sampleLabels[]{L"100%", L"150%"};
 
 bool word(ID2D1Factory& factory, ID2D1RenderTarget& target, ID2D1SolidColorBrush& brush,
-          std::wstring_view value, float center, float top, float em, EndCap cap) {
-    struct Letter { float left; ComPtr<ID2D1PathGeometry> path; };
+          std::wstring_view value, float center, float top, float em, LetterStyle style, const std::array<Glyph, 15>& table) {
+    struct Letter { float left; ComPtr<ID2D1TransformedGeometry> path; };
     std::vector<Letter> letters;
     float width{};
     for (size_t i = 0; i < value.size(); ++i) {
-        const auto* glyph = findGlyph(value[i], cap);
+        const auto* glyph = findGlyph(value[i], table);
         if (!glyph) return false;
-        if (i) width += em * letterGap(value[i - 1], value[i]);
-        auto path = makePath(factory, *glyph, em);
+        if (i) width += em * letterGap(value[i - 1], value[i], style);
+        auto path = makePath(factory, *glyph, em, style);
         if (!path) return false;
         letters.push_back({width, std::move(path)});
-        width += em * glyph->advance;
+        width += em * glyph->advance * style.widthScale;
     }
-    const auto stroke = makeStroke(factory, cap);
+    const auto stroke = makeStroke(factory, style.cap);
     if (!stroke) return false;
     const float left = center - width / 2;
     const float scale = em / dayHeight;
@@ -40,7 +40,7 @@ bool word(ID2D1Factory& factory, ID2D1RenderTarget& target, ID2D1SolidColorBrush
         brush.SetColor(color);
         for (const auto& letter : letters) {
             target.SetTransform(D2D1::Matrix3x2F::Translation(left + letter.left + dx * scale, top + dy * scale));
-            target.DrawGeometry(letter.path.Get(), &brush, clockStyle.stroke * scale, stroke.Get());
+            target.DrawGeometry(letter.path.Get(), &brush, style.stroke * scale, stroke.Get());
         }
     };
     for (const auto& shadow : clockShadow) layer(shadow.x, shadow.y, D2D1::ColorF(0, shadow.opacity));
@@ -63,21 +63,27 @@ bool drawSheet(ID2D1Factory& factory, IDWriteFactory& text, ID2D1RenderTarget& t
     target.BeginDraw();
     target.Clear(D2D1::ColorF(0x151C26));
     brush->SetColor(D2D1::ColorF(0xC0C9CE));
-    target.FillRectangle(D2D1::RectF(panelWidth, 0, sheetWidth, sheetHeight), brush.Get());
+    target.FillRectangle(D2D1::RectF(0, panelHeight, sheetWidth, sheetHeight), brush.Get());
     bool ok = true;
-    for (int panel = 0; panel < 2; ++panel) {
-        const float left = static_cast<float>(panel * panelWidth);
-        const unsigned ink = panel ? 0x18202B : 0xDFE8EF;
-        caption(panel ? L"LIGHT BACKDROP" : L"DARK BACKDROP", {left, 14, left + panelWidth, 45}, ink);
+    for (int panel = 0; panel < 4; ++panel) {
+        const bool light = panel >= 2;
+        const bool bold = panel % 2 != 0;
+        const float left = bold ? panelWidth : 0;
+        const float origin = light ? panelHeight : 0;
+        const auto style = bold ? boldStyle : clockStyle;
+        const auto& table = bold ? boldGlyphs : glyphs;
+        const unsigned ink = light ? 0x18202B : 0xDFE8EF;
+        caption(bold ? L"B  |  14% STROKE  /  1.0 GAP" : L"A  |  12% STROKE  /  0.7 GAP",
+                {left, origin + 14, left + panelWidth, origin + 45}, ink);
         for (size_t row = 0; row < std::size(weekdays); ++row) {
-            const float top = static_cast<float>(headerHeight + row * rowHeight);
+            const float top = origin + static_cast<float>(headerHeight + row * rowHeight);
             if (!word(factory, target, *brush.Get(), weekdays[row], left + panelWidth / 2,
-                      top, posterSize, clockStyle.cap)) ok = false;
-            for (size_t i = 0; i < std::size(sampleCaps); ++i) {
-                constexpr float cellWidth = panelWidth / 4.0f;
+                      top, posterSize, style, table)) ok = false;
+            for (size_t i = 0; i < std::size(sampleSizes); ++i) {
+                constexpr float cellWidth = panelWidth / static_cast<float>(std::size(sampleSizes));
                 const float cell = left + i * cellWidth;
                 if (!word(factory, target, *brush.Get(), weekdays[row], cell + cellWidth / 2,
-                          top + 164, sampleSizes[i], sampleCaps[i])) ok = false;
+                          top + 164, sampleSizes[i], style, table)) ok = false;
                 caption(sampleLabels[i], {cell, top + 225, cell + cellWidth, top + 254}, ink);
             }
         }

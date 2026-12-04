@@ -14,7 +14,8 @@ inline Microsoft::WRL::ComPtr<ID2D1StrokeStyle> makeStroke(ID2D1Factory& factory
     return stroke;
 }
 
-inline Microsoft::WRL::ComPtr<ID2D1PathGeometry> makePath(ID2D1Factory& factory, const Glyph& glyph, float size) {
+inline Microsoft::WRL::ComPtr<ID2D1TransformedGeometry> makePath(
+    ID2D1Factory& factory, const Glyph& glyph, float size, LetterStyle style = clockStyle) {
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> path;
     Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
     if (FAILED(factory.CreatePathGeometry(path.GetAddressOf())) || FAILED(path->Open(sink.GetAddressOf()))) return {};
@@ -40,7 +41,10 @@ inline Microsoft::WRL::ComPtr<ID2D1PathGeometry> makePath(ID2D1Factory& factory,
     }
     sink->EndFigure(end == start ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
     if (FAILED(sink->Close())) return {};
-    return path;
+    Microsoft::WRL::ComPtr<ID2D1TransformedGeometry> widened;
+    factory.CreateTransformedGeometry(path.Get(), D2D1::Matrix3x2F::Scale(style.widthScale, 1),
+                                      widened.GetAddressOf());
+    return widened;
 }
 
 }
