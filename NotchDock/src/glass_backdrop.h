@@ -114,19 +114,36 @@ private:
 class AsyncBackdrop {
 public:
     bool update(RECT area, unsigned dpi) {
+        const bool changed = consume(area, dpi, false);
+        request(area, dpi);
+        return changed;
+    }
+
+    void request(RECT area, unsigned dpi, HWND notify = nullptr, bool final = false) {
         if (!worker.joinable()) {
             try {
                 worker = std::jthread([this](std::stop_token stop) { run(stop); });
-            } catch (...) { return false; }
+            } catch (...) { return; }
         }
+        {
+            const std::lock_guard lock(mutex);
+            next = Request{area, dpi, epoch, notify, final};
+        }
+        wake.notify_one();
+    }
+
+    bool consume(RECT area, unsigned dpi, bool moving) {
         std::optional<Sample> completed;
         {
             const std::lock_guard lock(mutex);
             completed = std::exchange(result, std::nullopt);
-            next = Request{area, dpi, epoch};
         }
-        wake.notify_one();
-        if (!completed || completed->request.dpi != dpi || !EqualRect(&completed->request.area, &area)) return false;
+        if (!completed) return false;
+        if (moving) {
+            if (completed->image.empty()) return false;
+        } else if (completed->request.dpi != dpi || !EqualRect(&completed->request.area, &area)) {
+            return false;
+        }
         current = std::move(*completed);
         ++revision;
         return true;
@@ -140,6 +157,8 @@ public:
     int rows() const { return current.rows; }
     uint64_t version() const { return revision; }
 
+    static constexpr UINT sampleMessage = WM_APP + 31;
+
     void clear() {
         const std::lock_guard lock(mutex);
         ++epoch;
@@ -150,7 +169,7 @@ public:
     }
 
 private:
-    struct Request { RECT area; unsigned dpi; uint64_t epoch; };
+    struct Request { RECT area; unsigned dpi; uint64_t epoch; HWND notify; bool final; };
     struct Sample {
         Request request{};
         std::vector<unsigned> image;
@@ -170,10 +189,13 @@ private:
                     working.clear();
                     generation = request.epoch;
                 }
-                if (!working.update(request.area, request.dpi)) continue;
+                if (!working.update(request.area, request.dpi) && !request.final) continue;
                 Sample sample{request, working.image, working.columns, working.rows};
                 lock.lock();
-                if (request.epoch == epoch) result = std::move(sample);
+                if (request.epoch == epoch) {
+                    result = std::move(sample);
+                    if (request.notify) PostMessageW(request.notify, sampleMessage, 0, 0);
+                }
             } catch (...) {
                 working.clear();
             }
@@ -192,6 +214,7 @@ private:
 class WindowBackdrop {
 public:
     static constexpr UINT_PTR timer = 31;
+    static constexpr UINT sampleMessage = AsyncBackdrop::sampleMessage;
 
     void sync(HWND window, bool enabled) {
         if (!enabled) {
@@ -200,6 +223,7 @@ public:
                 SetWindowDisplayAffinity(window, WDA_NONE);
             }
             running = false;
+            moving = waitingForFinal = false;
             backdrop.clear();
         } else if (!running && SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE)) {
             running = SetTimer(window, timer, 33, nullptr) != 0;
@@ -208,13 +232,57 @@ public:
     }
 
     void tick(HWND window) {
+        if (moving) {
+            move(window);
+            return;
+        }
+        if (waitingForFinal) {
+            sampleReady(window);
+            if (waitingForFinal) requestMoveSample(window, true);
+            return;
+        }
         RECT area{};
         if (running && IsWindowVisible(window) && !IsIconic(window) && GetWindowRect(window, &area) &&
             backdrop.update(area, GetDpiForWindow(window))) InvalidateRect(window, nullptr, FALSE);
     }
 
+    void beginMove(HWND window) {
+        if (!running) return;
+        moving = true;
+        waitingForFinal = false;
+        lastMoveSample = GetTickCount64();
+        requestMoveSample(window, false);
+    }
+
+    void move(HWND window) {
+        if (!moving) return;
+        const auto now = GetTickCount64();
+        if (now - lastMoveSample < 33) return;
+        lastMoveSample = now;
+        requestMoveSample(window, false);
+    }
+
+    void endMove(HWND window) {
+        if (!moving) return;
+        moving = false;
+        waitingForFinal = requestMoveSample(window, true);
+        InvalidateRect(window, nullptr, FALSE);
+    }
+
+    void sampleReady(HWND window) {
+        RECT area{};
+        if ((!moving && !waitingForFinal) || !GetWindowRect(window, &area)) return;
+        if (backdrop.consume(area, GetDpiForWindow(window), moving)) {
+            if (!moving) waitingForFinal = false;
+            InvalidateRect(window, nullptr, FALSE);
+            // Present promptly even if mouse input keeps the modal loop busy.
+            if (moving) UpdateWindow(window);
+        }
+    }
+
     bool ready(HWND window) const {
         RECT area{};
+        if (moving || waitingForFinal) return !backdrop.image().empty();
         return running && GetWindowRect(window, &area) && backdrop.matches(area);
     }
 
@@ -240,7 +308,16 @@ public:
     }
 
 private:
+    bool requestMoveSample(HWND window, bool final) {
+        RECT area{};
+        if (!IsWindowVisible(window) || IsIconic(window) || !GetWindowRect(window, &area)) return false;
+        backdrop.request(area, GetDpiForWindow(window), window, final);
+        return true;
+    }
+
     AsyncBackdrop backdrop;
     bool running{};
+    bool moving{}, waitingForFinal{};
+    ULONGLONG lastMoveSample{};
 };
 }

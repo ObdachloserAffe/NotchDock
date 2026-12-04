@@ -655,6 +655,18 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == glass::WindowBackdrop::timer) { liveGlass->tick(window); return 0; }
         break;
+    case WM_ENTERSIZEMOVE:
+        liveGlass->beginMove(window);
+        break;
+    case WM_WINDOWPOSCHANGED:
+        if (!(reinterpret_cast<const WINDOWPOS*>(lp)->flags & SWP_NOMOVE)) liveGlass->move(window);
+        break;
+    case WM_EXITSIZEMOVE:
+        liveGlass->endMove(window);
+        break;
+    case glass::WindowBackdrop::sampleMessage:
+        liveGlass->sampleReady(window);
+        return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
     case WM_NCHITTEST: {

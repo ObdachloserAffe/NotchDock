@@ -4,6 +4,10 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ## [Unreleased]
 
+### Fixed
+
+- Der Glas-Hintergrund der Einstellungen aktualisiert sich beim Verschieben des Fensters weiter.
+
 ### Removed
 
 - Eigenes Startmenü aus der App entfernt. Startknopf und Windows-Taste öffnen das Standard-Windows-Startmenü.
