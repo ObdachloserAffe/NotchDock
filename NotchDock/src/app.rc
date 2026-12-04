@@ -14,7 +14,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "NotchDock\0"
-            VALUE "LegalCopyright", "Copyright (c) 2026 <MEIN NAME ODER GITHUB-NAME>\0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 ObdachloserAffe\0"
             VALUE "FileVersion", "0.1.3.0\0"
             VALUE "ProductName", "NotchDock\0"
             VALUE "ProductVersion", "0.1.3.0\0"
