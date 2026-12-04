@@ -5,6 +5,7 @@
 #include "lyrics.h"
 #include "phone_share.h"
 #include "transfer_filenames.h"
+#include "transfer_request.h"
 
 #include <algorithm>
 #include <array>
@@ -82,4 +83,65 @@ TEST_CASE("Clipboard budget keeps the newest prefix within count and byte limits
     CHECK(retainedCount(std::array<size_t, maxCount + 1>{}, bytes) == maxCount);
     CHECK(retainedCount(std::array{maxHistory - 1, size_t{1}, size_t{1}}, bytes) == 2);
     CHECK(retainedCount(std::array{maxHistory + 1, size_t{1}}, bytes) == 0);
+}
+
+TEST_CASE("Transfer requests accept browser routes and a partially received upload") {
+    using transfer_request::parse;
+    const auto download = parse("GET /session/0 HTTP/1.1\r\nHost: local\r\nCookie: nd_session=example\r\n\r\n");
+    REQUIRE(download);
+    CHECK_FALSE(download->post);
+    CHECK(download->target == "/session/0");
+    const auto pair = parse("POST /session/pair HTTP/1.1\r\nHost: local\r\n"
+                            "Origin: http://local\r\nX-NotchDock-Code: 123456\r\nContent-Length: 0\r\n\r\n");
+    REQUIRE(pair);
+    CHECK(pair->pin == "123456");
+    const auto upload = parse("POST /session/upload HTTP/1.1\r\nHost: local\r\n"
+                              "Content-Length: \t3 \r\nX-NotchDock-Filename: a.txt\r\n\r\nab");
+    REQUIRE(upload);
+    CHECK(upload->post);
+    CHECK(upload->contentLength == 3);
+    CHECK(upload->filename == "a.txt");
+    CHECK(upload->body == "ab");
+}
+
+TEST_CASE("Transfer requests reject missing, malformed and ambiguous headers") {
+    using transfer_request::parse;
+    for (const auto fields : {"Host local", "Host : local", ": local", "Host: ",
+                             "Host: local\r\n continued", "Host: lo\ncal",
+                             "Host: local\r\nhOsT: other",
+                             "Host: local\r\nX-NotchDock-Filename: a\r\nx-notchdock-filename: b",
+                             "Host: local\r\nContent-Length: 0\r\ncontent-length: 0",
+                             "Host: local\r\nContent-Length: +0",
+                             "Host: local\r\nContent-Length: 18446744073709551616",
+                             "Host: local\r\nTransfer-Encoding: chunked"}) {
+        CAPTURE(fields);
+        CHECK_FALSE(parse(std::string("POST /session/upload HTTP/1.1\r\n") + fields + "\r\n\r\n"));
+    }
+    CHECK_FALSE(parse("GET /session HTTP/1.1\r\n\r\n"));
+    CHECK_FALSE(parse("GET /session HTTP/1.1\r\nHost: local\r\n"));
+    CHECK_FALSE(parse("POST /session/upload HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\nab"));
+}
+
+TEST_CASE("Transfer requests reject headers beyond the receive limit") {
+    const std::string prefix = "GET /session HTTP/1.1\r\nHost: local\r\nX-Padding: ";
+    const std::string end = "\r\n\r\n";
+    const auto room = transfer_request::maxHeaderBytes - prefix.size() - end.size();
+    CHECK(transfer_request::parse(prefix + std::string(room, 'x') + end));
+    CHECK_FALSE(transfer_request::parse(prefix + std::string(room + 1, 'x') + end));
+}
+
+TEST_CASE("Transfer requests accept only plain transfer paths") {
+    for (const auto path : {"/session/../upload", "/session/%2e%2e/upload", "/session/..\\upload",
+                           "http://local/session", "/session?q=1"}) {
+        CAPTURE(path);
+        CHECK_FALSE(transfer_request::parse(std::string("GET ") + path + " HTTP/1.1\r\nHost: local\r\n\r\n"));
+    }
+}
+
+TEST_CASE("Transfer PIN matching requires all six digits to agree") {
+    CHECK(transfer_request::pinMatches("012345", "012345"));
+    CHECK_FALSE(transfer_request::pinMatches("112345", "012345"));
+    CHECK_FALSE(transfer_request::pinMatches("012344", "012345"));
+    CHECK_FALSE(transfer_request::pinMatches("01234", "012345"));
+    CHECK_FALSE(transfer_request::pinMatches("0123450", "012345"));
 }

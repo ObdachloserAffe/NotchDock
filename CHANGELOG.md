@@ -4,6 +4,15 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ## [Unreleased]
 
+### Added
+
+- Windows-Build und Unit-Tests in GitHub Actions.
+
+### Security
+
+- Die Handy-Kopplung vergleicht den PIN ohne vorzeitigen Abbruch bei einzelnen falschen Ziffern.
+- Der Transfer-Server weist fehlerhafte, doppelte und zu große HTTP-Header sowie unzulässige Pfade zurück.
+
 ## [0.1.3.0] - 2026-11-30
 
 ### Added

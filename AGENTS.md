@@ -90,6 +90,18 @@ Ein bereits laufendes NotchDock regulär schließen, bevor der gleiche EXE-Pfad 
 
 **Nur nutzen:** Die bereitgestellte Setup-EXE pro Benutzer installieren. Das Setup-Paket verwendet einen statisch verlinkten MSVC-Build. Der normale CMake-Entwicklerbuild verwendet weiterhin die dynamische MSVC-Laufzeit. Die Hardware-Abnahme für Windows 10 und 11 steht aus.
 
+### Tests und CI
+
+Im Ordner `NotchDock` konfigurieren, bauen und testen.
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DNOTCHDOCK_BUILD_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure --no-tests=error
+```
+
+Die Testoption ist standardmäßig aus. Der erste Test-Build bezieht doctest über FetchContent. Das Konsolen-Target prüft Dateinamen, Transfer-Requests und PIN-Vergleich, LRC, QR und Clipboard-Budget ohne Fenster oder COM-Initialisierung. Der Build-Workflow führt dieselben Schritte bei Pushes und Pull Requests auf `windows-2022` aus. Bei Fehlern hängt er das Build- und Testprotokoll als Artefakt an.
+
 ### Installer bauen und abnehmen
 
 `scripts/build_installer.ps1` aus der Git-Wurzel aufrufen. Der Build braucht Inno Setup 6.3 oder neuer. Mit `-IsccPath` kann ein eigener Compilerpfad, mit `-KeepBuild` ein aufzubewahrendes Staging aktiviert werden. Das Skript konfiguriert einen frischen x64-Release mit `-DNOTCHDOCK_STATIC_RUNTIME=ON`, prüft Architektur und Importe per `dumpbin` und gibt eine Setup-EXE unter `dist\` aus. Der Payload besteht aus `NotchDock.exe`. Der Recovery-Helfer ist ein Startmodus derselben EXE. Versionsquelle ist `src/app.rc`.

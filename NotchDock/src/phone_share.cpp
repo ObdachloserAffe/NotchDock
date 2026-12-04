@@ -6,6 +6,7 @@
 #include "phone_share.h"
 #include "diagnostics.h"
 #include "transfer_filenames.h"
+#include "transfer_request.h"
 
 #include <algorithm>
 #include <charconv>
@@ -233,7 +234,7 @@ struct PhoneShare::State {
         }
     }
 
-    void upload(SOCKET socket, std::string_view headersOnly, std::string_view body, std::stop_token stop) {
+    void upload(SOCKET socket, const transfer_request::Request& request, std::stop_token stop) {
         const auto reply = [&](std::string_view status) {
             std::string_view message = "Ungueltiger oder abgebrochener Upload.";
             if (status.starts_with("413")) message = "Upload-Limit erreicht (256 MB pro Datei, 1 GB und 100 Dateien pro Sitzung).";
@@ -244,31 +245,10 @@ struct PhoneShare::State {
             if (status.starts_with("201")) message = "Datei gespeichert und mit Herkunftsschutz markiert.";
             this->reply(socket, status, message, stop);
         };
-        uint64_t size{};
-        bool haveSize{};
-        std::wstring name;
-        while (!headersOnly.empty()) {
-            const auto end = headersOnly.find("\r\n");
-            const auto line = headersOnly.substr(0, end);
-            const auto colon = line.find(':');
-            if (colon == std::string_view::npos) return reply("400 Bad Request");
-            std::string field(line.substr(0, colon));
-            for (auto& ch : field) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-            auto value = line.substr(colon + 1);
-            const auto first = value.find_first_not_of(" \t");
-            value.remove_prefix(first == std::string_view::npos ? value.size() : first);
-            if (field == "transfer-encoding") return reply("400 Bad Request");
-            if (field == "content-length") {
-                const auto result = std::from_chars(value.data(), value.data() + value.size(), size);
-                if (haveSize || result.ec != std::errc{} || result.ptr != value.data() + value.size())
-                    return reply("400 Bad Request");
-                haveSize = true;
-            }
-            if (field == "x-notchdock-filename") name = uploadName(value);
-            if (end == std::string_view::npos) break;
-            headersOnly.remove_prefix(end + 2);
-        }
-        if (!haveSize || name.empty() || body.size() > size) return reply("400 Bad Request");
+        const auto size = request.contentLength.value_or(0);
+        auto body = request.body;
+        const auto name = uploadName(request.filename);
+        if (!request.contentLength || name.empty()) return reply("400 Bad Request");
         if (size > uploadLimit || size > sessionLimit - receivedBytes || receivedFiles >= sessionFileLimit)
             return reply("413 Content Too Large");
         if (receiveFolder.empty()) return reply("503 Service Unavailable");
@@ -356,7 +336,7 @@ struct PhoneShare::State {
         constexpr DWORD timeout = 1200;
         setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
         setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-        std::array<char, 8192> buffer{};
+        std::array<char, transfer_request::maxHeaderBytes> buffer{};
         size_t used{};
         const auto deadline = std::min(expires, Clock::now() + std::chrono::seconds(3));
         std::string_view header;
@@ -367,53 +347,27 @@ struct PhoneShare::State {
             header = {buffer.data(), used};
             if (header.find("\r\n\r\n") != std::string_view::npos) break;
         }
-        const auto headerEnd = header.find("\r\n\r\n");
-        if (headerEnd == std::string_view::npos) return;
-        const auto lineEnd = header.find("\r\n");
-        const bool post = header.starts_with("POST ");
-        if (!post && !header.starts_with("GET ")) return;
-        const size_t start = post ? 5 : 4;
-        const size_t end = header.find(' ', start);
-        if (end == std::string_view::npos || end >= lineEnd ||
-            header.substr(end + 1, lineEnd - end - 1) != "HTTP/1.1")
-            return reply(socket, "400 Bad Request", "Ungueltige HTTP-Anfrage.", stop);
-        const auto url = header.substr(start, end - start);
+        if (used == buffer.size() && header.find("\r\n\r\n") == header.npos)
+            return reply(socket, "431 Request Header Fields Too Large", "Ungueltige Header.", stop);
+        const auto request = transfer_request::parse(header);
+        if (!request) return reply(socket, "400 Bad Request", "Ungueltige HTTP-Anfrage.", stop);
+        const auto url = request->target;
+        const bool post = request->post;
+        auto cookie = request->cookie;
         if (Clock::now() >= expires) return;
         if (url != path && !url.starts_with(path + "/"))
             return reply(socket, "404 Not Found", "Freigabe nicht gefunden.", stop);
-        if (lineEnd == headerEnd) return reply(socket, "400 Bad Request", "HTTP-Header fehlen.", stop);
-        const auto fields = header.substr(lineEnd + 2, headerEnd - lineEnd - 2);
-        std::string_view host, origin, cookie, suppliedPin;
-        auto lines = fields;
-        while (!lines.empty()) {
-            const auto endOfLine = lines.find("\r\n");
-            const auto line = lines.substr(0, endOfLine);
-            const auto colon = line.find(':');
-            if (colon == std::string_view::npos) return reply(socket, "400 Bad Request", "Ungueltige Header.", stop);
-            auto field = std::string(line.substr(0, colon));
-            for (auto& ch : field) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-            auto value = line.substr(colon + 1);
-            const auto first = value.find_first_not_of(" \t");
-            value.remove_prefix(first == std::string_view::npos ? value.size() : first);
-            auto* output = field == "host" ? &host : field == "origin" ? &origin :
-                           field == "cookie" ? &cookie : field == "x-notchdock-code" ? &suppliedPin : nullptr;
-            if (output) {
-                if (!output->empty() || value.empty())
-                    return reply(socket, "400 Bad Request", "Ungueltige Header.", stop);
-                *output = value;
-            }
-            if (endOfLine == std::string_view::npos) break;
-            lines.remove_prefix(endOfLine + 2);
-        }
-        if (host != authority || (post && origin != "http://" + authority))
+        if (request->host != authority || (post && request->origin != "http://" + authority))
             return reply(socket, "403 Forbidden", "Anfrage stammt nicht von dieser Freigabeseite.", stop);
 
         if (post && url == path + "/pair") {
+            if (request->contentLength.value_or(0) != 0)
+                return reply(socket, "400 Bad Request", "Ungueltige HTTP-Anfrage.", stop);
             if (paired) return reply(socket, "409 Conflict", "Freigabe ist bereits gekoppelt.", stop);
             if (pairAttempts >= maxPairAttempts)
                 return reply(socket, "429 Too Many Requests", "Kopplung gesperrt. Am PC eine neue Freigabe starten.", stop);
             ++pairAttempts;
-            if (suppliedPin != pin) {
+            if (!transfer_request::pinMatches(request->pin, pin)) {
                 pairingLocked = pairAttempts == maxPairAttempts;
                 if (pairingLocked) {
                     PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
@@ -445,7 +399,7 @@ struct PhoneShare::State {
         if (post) {
             if (!authorized) return reply(socket, "403 Forbidden", "Zuerst den Browser koppeln.", stop);
             if (url == path + "/upload")
-                upload(socket, fields, header.substr(headerEnd + 4), stop);
+                upload(socket, *request, stop);
             else reply(socket, "404 Not Found", "Ziel nicht gefunden.", stop);
             return;
         }
