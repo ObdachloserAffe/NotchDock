@@ -43,9 +43,14 @@ constexpr Choice themes[]{{L"Schwarz", 72}, {L"Graphit", 70}, {L"Ros\u00E9", 57}
 constexpr Choice visualizers[]{{L"Pixel", 60}, {L"Balken", 66}};
 constexpr Choice backgrounds[]{{L"Albumfarben", 103}, {L"Schlicht", 74}};
 constexpr Choice surfaces[]{{L"Vollfarbe", 86}, {L"Glas", 60}};
-constexpr PCWSTR sections[]{L"Darstellung", L"Tastenk\u00FCrzel", L"Desktop-Uhr", L"System", L"Handy-Transfer"};
+constexpr PCWSTR sections[]{L"Darstellung", L"Tastenk\u00FCrzel", L"Desktop-Uhr", L"System", L"Handy-Transfer", L"Transfer-Schutz"};
 constexpr int systemSection = 3;
 constexpr int phoneSection = 4;
+constexpr int securitySection = 5;
+constexpr RECT securityControl(int index) {
+    const int top = 84 + index * 75;
+    return {contentLeft, top, contentLeft + 275, top + 28};
+}
 constexpr int phoneActionLeft = width - 146;
 constexpr RECT phoneControl(int index) {
     if (index == 0) return {phoneActionLeft, 53, width - 18, 77};
@@ -293,6 +298,7 @@ int Settings::shadowPadding(UINT dpi) const {
 void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
     const HWND foreground = GetForegroundWindow();
     refreshClockFont();
+    phoneSecurity = phone_security::load();
     const bool created = !window;
     if (!window) {
         WNDCLASSW definition{};
@@ -445,6 +451,20 @@ void Settings::activatePhoneControl(int index) {
     refreshPhoneDevices();
 }
 
+void Settings::activateSecurityControl(int index) {
+    auto next = phoneSecurity;
+    switch (index) {
+    case 0: next.publicMode = static_cast<phone_security::PublicMode>((static_cast<int>(next.publicMode) + 1) % 3); break;
+    case 1: next.strictMode = static_cast<phone_security::StrictMode>((static_cast<int>(next.strictMode) + 1) % 3); break;
+    case 2: next.allTypes = !next.allTypes; break;
+    default: return;
+    }
+    if (phone_security::save(next)) { phoneSecurity = next; feedback.clear(); }
+    else feedback = L"\u00C4nderung konnte nicht gespeichert werden.";
+    securityFocus = index;
+    InvalidateRect(window, nullptr, FALSE);
+}
+
 void Settings::pick(int x, int y) {
     const int padding = shadowPadding(GetDpiForWindow(window));
     x -= padding;
@@ -459,12 +479,21 @@ void Settings::pick(int x, int y) {
                 editing = -1;
                 clockFocus = -1;
                 phoneFocus = -1;
+                securityFocus = -1;
                 feedback.clear();
                 refreshPhoneDevices();
                 InvalidateRect(window, nullptr, FALSE);
                 return;
             }
         }
+    }
+    if (section == securitySection) {
+        for (int i = 0; i < 3; ++i) {
+            const auto box = securityControl(i);
+            if (x >= px(box.left) && x < px(box.right) && y >= px(box.top) && y < px(box.bottom))
+                activateSecurityControl(i);
+        }
+        return;
     }
     if (section == phoneSection) {
         const int count = 3 + static_cast<int>(phoneDevices.size());
@@ -797,7 +826,9 @@ void Settings::paint() {
             text(L"Standard", folderResetLeft, folderButtonTop, folderResetLeft + 98,
                  folderButtonBottom, buttonInk, false, true);
         }
-        text(uploadFolder.empty() ? L"Downloads\\NotchDock" : uploadFolder.c_str(),
+        const auto destination = uploadFolder.empty() ? std::wstring(L"Downloads\\NotchDock\\Eingang") :
+                                                        uploadFolder + L"\\Eingang";
+        text(destination.c_str(),
              contentLeft, 414, width - 18, 433, muted);
     }
     if (section == phoneSection) {
@@ -828,6 +859,29 @@ void Settings::paint() {
             button(index, L"Vergessen");
         }
         text(feedback.c_str(), contentLeft, 413, width - 18, 435, white);
+    }
+    if (section == securitySection) {
+        constexpr PCWSTR publicLabels[]{L"Fragen", L"Immer sperren", L"Immer erlauben (strenger Modus)"};
+        constexpr PCWSTR strictLabels[]{L"Auto", L"Immer an", L"Aus"};
+        const PCWSTR labels[]{publicLabels[static_cast<int>(phoneSecurity.publicMode)],
+                             strictLabels[static_cast<int>(phoneSecurity.strictMode)],
+                             phoneSecurity.allTypes ? L"An (nur im normalen Modus)" : L"Aus"};
+        constexpr PCWSTR titles[]{L"Handy-Transfer in \u00F6ffentlichen Netzen", L"Strenger Modus",
+                                  L"Alle Dateitypen erlauben"};
+        for (int i = 0; i < 3; ++i) {
+            const auto box = securityControl(i);
+            text(titles[i], contentLeft, box.top - 28, width - 18, box.top - 2, white, true);
+            if (securityFocus == i && GetFocus() == window) {
+                rounded(box.left - 3, box.top - 3, box.right + 3, box.bottom + 3, 13, RGB(0, 0, 0));
+                rounded(box.left - 2, box.top - 2, box.right + 2, box.bottom + 2, 12, RGB(255, 255, 255));
+            }
+            const auto buttonFill = mixColor(background, accent, 12);
+            rounded(box.left, box.top, box.right, box.bottom, 11, rgb(buttonFill));
+            text(labels[i], box.left, box.top, box.right, box.bottom, controlInk(buttonFill, white), false, true);
+        }
+        text(L"In \u00F6ffentlichen Netzen gilt bei Freigabe immer der strenge Modus.",
+            contentLeft, 320, width - 18, 351, muted);
+        text(feedback.c_str(), contentLeft, 365, width - 18, 393, white);
     }
     SelectObject(dc, previousFont);
     if (heading) DeleteObject(heading);
@@ -936,7 +990,7 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
     case WM_PAINT: paint(); return 0;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
-        if (section == 2 || section == phoneSection) InvalidateRect(window, nullptr, FALSE);
+        if (section == 2 || section == phoneSection || section == securitySection) InvalidateRect(window, nullptr, FALSE);
         break;
     case WM_NCHITTEST: {
         const int padding = shadowPadding(GetDpiForWindow(window));
@@ -980,11 +1034,23 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
         if (message == WM_KEYDOWN && wp == VK_TAB && GetKeyState(VK_CONTROL) < 0) {
             const int count = static_cast<int>(ARRAYSIZE(sections));
             section = (section + (GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1)) % count;
-            clockFocus = phoneFocus = -1;
+            clockFocus = phoneFocus = securityFocus = -1;
             feedback.clear();
             refreshPhoneDevices();
             InvalidateRect(window, nullptr, FALSE);
             return 0;
+        }
+        if (message == WM_KEYDOWN && section == securitySection) {
+            if (wp == VK_TAB) {
+                const bool back = GetKeyState(VK_SHIFT) < 0;
+                securityFocus = securityFocus < 0 ? (back ? 2 : 0) : (securityFocus + (back ? 2 : 1)) % 3;
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+            if ((wp == VK_RETURN || wp == VK_SPACE) && securityFocus >= 0) {
+                if (!(lp & (1L << 30))) activateSecurityControl(securityFocus);
+                return 0;
+            }
         }
         if (message == WM_KEYDOWN && section == phoneSection) {
             if (wp == VK_TAB) {

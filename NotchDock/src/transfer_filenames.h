@@ -23,7 +23,7 @@ inline std::string encodeFilename(std::string_view name) {
     return encoded;
 }
 
-inline std::wstring uploadName(std::string_view encoded) {
+inline std::wstring uploadName(std::string_view encoded, bool rejectStreams = false) {
     if (encoded.empty() || encoded.size() > 4096) return {};
     std::string bytes;
     for (size_t i = 0; i < encoded.size(); ++i) {
@@ -44,6 +44,7 @@ inline std::wstring uploadName(std::string_view encoded) {
     std::wstring name(size, L'\0');
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
         static_cast<int>(bytes.size()), name.data(), size);
+    if (rejectStreams && name.find(L':') != name.npos) return {};
     for (auto& ch : name) {
         if (ch < 32 || std::wstring_view(L"<>:\"/\\|?*").find(ch) != std::wstring_view::npos) ch = L'_';
     }

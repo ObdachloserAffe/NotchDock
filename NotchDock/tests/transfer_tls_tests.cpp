@@ -7,6 +7,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <random>
 #include <thread>
 
 namespace {
@@ -265,5 +266,39 @@ TEST_CASE("Schannel rejects plaintext, a broken ClientHello, a disconnected peer
         CHECK_FALSE(accepted);
         CHECK(elapsed < 1500ms);
         if (input.size() == 1) CHECK(elapsed >= 130ms);
+    }
+}
+
+TEST_CASE("Schannel handles deterministic malformed ClientHello mutations") {
+    IN_ADDR address{};
+    address.s_addr = htonl(INADDR_LOOPBACK);
+    transfer_tls::Certificate cert;
+    REQUIRE(cert.create(address));
+    std::mt19937 random(0xc119);
+    for (unsigned i = 0; i < 64; ++i) {
+        Loopback loopback;
+        REQUIRE(loopback.listener != INVALID_SOCKET);
+        const SOCKET client = loopback.connectClient();
+        REQUIRE(client != INVALID_SOCKET);
+        const SOCKET server = loopback.acceptClient();
+        REQUIRE(server != INVALID_SOCKET);
+        std::array<char, 112> hello{};
+        hello[0] = 0x16;
+        hello[1] = hello[2] = 3;
+        hello[4] = 107;
+        hello[5] = 1;
+        hello[8] = 103;
+        hello[9] = hello[10] = 3;
+        const auto offset = 5 + random() % (hello.size() - 5);
+        hello[offset] = static_cast<char>(random() & 255);
+        const auto bytes = static_cast<int>(6 + random() % (hello.size() - 5));
+        CHECK(send(client, hello.data(), bytes, 0) == bytes);
+        shutdown(client, SD_SEND);
+        {
+            transfer_tls::Stream stream(server, {}, Clock::now() + 1s);
+            CHECK_FALSE(stream.accept(cert.credentials(), 180ms));
+        }
+        closesocket(server);
+        closesocket(client);
     }
 }

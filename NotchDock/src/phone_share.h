@@ -14,7 +14,7 @@ public:
     PhoneShare();
     ~PhoneShare();
     static constexpr UINT receivedMessage = WM_APP + 11;
-    bool start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder);
+    bool start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder, bool publicPermission = false);
     void addReceived(FileShelf& shelf);
     void stop();
     bool active() const { return state != nullptr; }
@@ -25,8 +25,12 @@ public:
     std::wstring_view fingerprint() const;
     bool copyLink(HWND owner) const;
     static void cleanStaleKeys();
-    enum class Approval { None, Remember, Connect };
+    enum class Approval { None, Remember, Connect, Strict };
     Approval approval() const;
+    std::wstring peerLabel() const;
+    bool asksPublicPermission() const { return askPublic; }
+    bool publicBlocked() const { return blockedPublic; }
+    bool strict() const;
     void decide(bool allow);
     bool knownConnected() const;
 
@@ -36,4 +40,8 @@ private:
     std::vector<std::unique_ptr<State>> stopping;
     Qr qr{};
     std::wstring failure;
+    bool askPublic{};
+    bool blockedPublic{};
+    uint64_t askedAdapter{};
+    uint32_t askedAddress{};
 };

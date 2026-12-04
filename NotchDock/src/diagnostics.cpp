@@ -23,9 +23,9 @@ constexpr Context contexts[]{
     {"clipboard", "capture-worker"}, {"clipboard", "restore"}, {"controls", "enumerate-radios"},
     {"controls", "brightness-worker"}, {"camera", "capture"}, {"audio", "toggle-microphone"},
     {"recorder", "recording-failed"}, {"transfer", "http-request"}, {"transfer", "worker"},
-    {"transfer", "write-origin-marker"}
+    {"transfer", "write-origin-marker"}, {"transfer", "key-cleanup"}
 };
-static_assert(std::size(contexts) == static_cast<size_t>(Event::TransferMarker) + 1);
+static_assert(std::size(contexts) == static_cast<size_t>(Event::TransferKeyCleanup) + 1);
 constexpr const char* domains[]{"win32", "hresult", "http", "internal"};
 
 struct Record {

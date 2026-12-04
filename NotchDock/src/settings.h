@@ -3,6 +3,7 @@
 #include "window_switcher.h"
 #include "ui_motion.h"
 #include "phone_devices.h"
+#include "phone_security.h"
 #include <windows.h>
 #include <string>
 #include <memory>
@@ -57,6 +58,7 @@ private:
     void changeReceiveFolder(bool reset);
     void activateClockControl(int index);
     void activatePhoneControl(int index);
+    void activateSecurityControl(int index);
     void shapeWindow();
     void centerWindow(UINT dpi);
     int shadowPadding(UINT dpi) const;
@@ -74,7 +76,9 @@ private:
     bool clockUsesAnurati{};
     int clockFocus{-1};
     int phoneFocus{-1};
+    int securityFocus{-1};
     phone_devices::Preferences phonePreferences;
+    phone_security::Settings phoneSecurity;
     std::vector<phone_devices::Device> phoneDevices;
     std::wstring feedback;
     std::wstring uploadFolder;

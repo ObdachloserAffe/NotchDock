@@ -8,7 +8,7 @@ target_sources(NotchDock PRIVATE src/window_preview_capture.cpp src/window_switc
 target_sources(NotchDock PRIVATE src/lyrics_parse.cpp)
 target_sources(NotchDock PRIVATE src/desktop_clock.cpp)
 target_sources(NotchDock PRIVATE src/phone_devices.cpp)
-target_sources(NotchDock PRIVATE src/transfer_tls.cpp)
+target_sources(NotchDock PRIVATE src/transfer_tls.cpp src/phone_security.cpp)
 target_link_libraries(NotchDock PRIVATE secur32 crypt32 ncrypt)
 target_link_libraries(NotchDock PRIVATE d3d11)
 target_link_libraries(NotchDock PRIVATE pdh)

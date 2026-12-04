@@ -157,6 +157,21 @@ constexpr auto finishPhone = D2D1_RECT_F{454, 402, 629, 429};
 constexpr auto approvePhone = D2D1_RECT_F{454, 363, 536, 393};
 constexpr auto declinePhone = D2D1_RECT_F{542, 363, 629, 393};
 constexpr auto copyPhone = D2D1_RECT_F{454, 229, 629, 254};
+constexpr auto networkSettingsPhone = D2D1_RECT_F{454, 206, 629, 233};
+constexpr auto allowPublicPhone = D2D1_RECT_F{454, 246, 629, 278};
+enum class PhoneAction { Finish, Copy, Approve, Decline, NetworkSettings, AllowPublic };
+constexpr D2D1_RECT_F phoneButtons[]{finishPhone, copyPhone, approvePhone, declinePhone, networkSettingsPhone, allowPublicPhone};
+bool phoneActionAvailable(const PhoneShare& share, PhoneAction action) {
+    switch (action) {
+    case PhoneAction::Finish: return true;
+    case PhoneAction::Copy: return share.active();
+    case PhoneAction::Approve:
+    case PhoneAction::Decline: return share.approval() != PhoneShare::Approval::None;
+    case PhoneAction::NetworkSettings: return share.publicBlocked();
+    case PhoneAction::AllowPublic: return share.asksPublicPermission();
+    }
+    return false;
+}
 constexpr auto closePhone = D2D1_RECT_F{608, 8, 632, 30};
 constexpr auto lyricsButton = D2D1_RECT_F{367, 7, 432, 32};
 constexpr auto closeLyrics = D2D1_RECT_F{652, 10, 676, 33};
@@ -250,6 +265,8 @@ public:
                makeFormat(21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, trackFormat) &&
                makeFormat(14.0f, DWRITE_FONT_WEIGHT_NORMAL, artistFormat) &&
                makeFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL, detailFormat) &&
+               makeFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL, phoneFormat) &&
+               SUCCEEDED(phoneFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER)) &&
                makeFormat(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, lyricFormat) &&
                SUCCEEDED(lyricFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)) &&
                makeNotchOutline(expandedWidth, expandedHeight, 14, 16, 32, expandedOutline) &&
@@ -264,7 +281,7 @@ public:
               const std::array<float, 3>& hover, float contentOpacity, const FileShelf& shelf, size_t firstFile,
               bool shelfOpen, bool incoming, const Volume& volume, const ClipboardHistory& history,
               bool clipboardOpen, ClipKind filter, size_t firstClip, std::wstring_view clipStatus,
-              bool widgetsOpen, const Widgets& widgets, const PhoneShare& phoneShare, bool phonePanel,
+              bool widgetsOpen, const Widgets& widgets, const PhoneShare& phoneShare, bool phonePanel, int phoneFocus,
               bool controlsOpen, const Controls& controls, std::optional<float> brightnessPreview,
               bool lyricsOpen, const Lyrics& lyrics, bool launcherOpen, const Launcher& launcher,
               ScreenRecorder::Status recording, bool callOpen, const CallDevices& call,
@@ -349,7 +366,7 @@ public:
         }
         if (expansion == 1.0 && (shelfOpen || incoming)) {
             drawShelf(shelf, firstFile, incoming);
-            if (phonePanel && !incoming) drawPhoneShare(phoneShare);
+            if (phonePanel && !incoming) drawPhoneShare(phoneShare, phoneFocus);
         } else if (expansion == 1.0 && clipboardOpen) {
             drawClipboard(history, filter, firstClip, clipStatus);
         } else if (expansion == 1.0 && widgetsOpen) {
@@ -1243,7 +1260,7 @@ private:
         }
     }
 
-    void drawPhoneShare(const PhoneShare& share) {
+    void drawPhoneShare(const PhoneShare& share, int focus) {
         const auto panel = D2D1::RoundedRect(
             {phoneLeft, 5, expandedWidth + phoneWidth - 1.0f, phoneHeight - 1.0f}, 12, 12);
         brush->SetColor(D2D1::ColorF(palette::background));
@@ -1271,33 +1288,48 @@ private:
                 }
             }
             target->SetAntialiasMode(previous);
-            text(share.url(), detailFormat.Get(), {454, 187, 630, 225}, palette::secondary);
+            text(share.url(), phoneFormat.Get(), {454, 187, 630, 225}, palette::secondary);
             label(copyPhone, L"Link kopieren", true);
             text(std::wstring(L"SHA-256: ") + std::wstring(share.fingerprint()), detailFormat.Get(),
                  {454, 257, 630, 278}, palette::foreground);
-            text(L"Im Browser unter Zertifikatdetails vergleichen", detailFormat.Get(),
+            text(L"Im Browser unter Zertifikatdetails vergleichen", phoneFormat.Get(),
                  {454, 279, 630, 307}, palette::secondary);
             const auto approval = share.approval();
+            const bool strict = share.strict();
             if (approval != PhoneShare::Approval::None) {
                 const bool remember = approval == PhoneShare::Approval::Remember;
-                text(remember ? L"Gekoppeltes Ger\u00E4t merken?" : L"Bekanntes Ger\u00E4t zulassen?",
+                const auto title = strict ? share.peerLabel() :
+                    std::wstring(remember ? L"Gekoppeltes Ger\u00E4t merken?" : L"Bekanntes Ger\u00E4t zulassen?");
+                text(title,
                      detailFormat.Get(), {454, 307, 630, 333}, palette::foreground);
-                text(L"Nur im eigenen WLAN best\u00E4tigen.", detailFormat.Get(),
+                text(strict ? L"Fingerabdruck und IP am Handy vergleichen." : L"Nur im eigenen WLAN best\u00E4tigen.", phoneFormat.Get(),
                      {454, 333, 630, 362}, palette::secondary);
                 label(approvePhone, remember ? L"Merken" : L"Zulassen", true);
                 label(declinePhone, remember ? L"Nicht merken" : L"Ablehnen", true);
             } else {
                 text(share.status(), detailFormat.Get(), {454, 309, 630, 340}, palette::foreground);
-                text(L"Lokales Netz \u00B7 HTTPS", detailFormat.Get(),
+                text(strict ? L"Strenger Modus aktiv" : L"Normaler Modus", detailFormat.Get(),
                      {454, 341, 630, 362}, palette::secondary);
-                text(L"Zielordner siehe System\nOrdner ggf. synchronisiert", detailFormat.Get(),
+                text(strict ? L"Fremdes Netz. Besser: eigener Handy-Hotspot. Die Firewall kann blockieren." :
+                              L"Falls keine Verbindung: Windows-Firewall pr\u00FCfen.", phoneFormat.Get(),
                      {454, 368, 630, 399}, palette::secondary);
             }
         } else {
             text(share.error().empty() ? L"Die Freigabe ist beendet." : std::wstring_view(share.error()),
-                 detailFormat.Get(), {454, 71, 630, 133}, palette::secondary);
+                 phoneFormat.Get(), {454, 71, 630, 133}, palette::secondary);
+            if (share.publicBlocked()) {
+                text(L"Eigenes Netz, z. B. Handy-Hotspot? In den Windows-Einstellungen als Privat markieren.",
+                     phoneFormat.Get(), {454, 140, 630, 205}, palette::secondary);
+                label(networkSettingsPhone, L"Netzwerkeinstellungen", true);
+                if (share.asksPublicPermission()) label(allowPublicPhone, L"Trotzdem erlauben", true);
+            }
         }
-        label(finishPhone, share.knownConnected() ? L"Trennen" : share.active() ? L"Fertig" : L"Zur\u00FCck", true, true);
+        label(finishPhone, share.knownConnected() || (share.active() && share.strict()) ? L"Trennen" :
+              share.active() ? L"Fertig" : share.publicBlocked() ? L"Abbrechen" : L"Zur\u00FCck", true, true);
+        if (focus >= 0 && phoneActionAvailable(share, static_cast<PhoneAction>(focus))) {
+            brush->SetColor(D2D1::ColorF(palette::foreground));
+            target->DrawRoundedRectangle(D2D1::RoundedRect(phoneButtons[focus], 6, 6), brush.Get(), 2);
+        }
     }
 
     void drawLyrics(const Lyrics& lyrics, const Media& media, std::optional<double> scrub) {
@@ -1675,6 +1707,7 @@ private:
     ComPtr<IDWriteTextFormat> artistFormat;
     ComPtr<IDWriteTextFormat> lyricFormat;
     ComPtr<IDWriteTextFormat> detailFormat;
+    ComPtr<IDWriteTextFormat> phoneFormat;
     struct ClipboardBitmap {
         std::weak_ptr<const ClipboardHistory::Entry> source;
         ComPtr<ID2D1Bitmap> bitmap;
@@ -1866,7 +1899,7 @@ private:
                             static_cast<float>(dpi) / 96.0f, scrub, hover, static_cast<float>(tabMotion.value(now)),
                             shelf, firstFile, shelfOpen, incoming, volume, clipboard,
                             clipboardOpen, clipFilter, firstClip, clipStatus, widgetsOpen, widgets,
-                            phoneShare, phonePanel, controlsOpen, controls, brightnessPreview,
+                            phoneShare, phonePanel, phoneFocus, controlsOpen, controls, brightnessPreview,
                             showLyrics, lyrics, launcherOpen, launcher, recorder.status(), callOpen,
                             call, deviceChooser, firstDevice, showCamera, appearance);
     }
@@ -2526,21 +2559,20 @@ private:
             redrawDesktop();
         } else if (shelfOpen) {
             if (phonePanel) {
-                if (clicked(finishPhone) || clicked(closePhone)) endPhoneShare();
-                else if (clicked(approvePhone)) phoneShare.decide(true);
-                else if (clicked(declinePhone)) phoneShare.decide(false);
-                else if (clicked(copyPhone) && phoneShare.active()) phoneShare.copyLink(hwnd);
+                if (clicked(closePhone)) endPhoneShare();
+                else for (int i = 0; i < ARRAYSIZE(phoneButtons); ++i) {
+                    if (clicked(phoneButtons[i]) && phoneActionAvailable(phoneShare, static_cast<PhoneAction>(i))) {
+                        runPhoneAction(static_cast<PhoneAction>(i));
+                        break;
+                    }
+                }
                 redraw();
                 return true;
             }
             if (clicked(sendPhone)) {
                 phonePanel = true;
                 raiseIsland();
-                if (phoneShare.start(shelf, hwnd, settings.receiveFolder()) &&
-                    !SetTimer(hwnd, phoneShareTimer, phoneShareLifetime, nullptr)) {
-                    phoneShare.stop();
-                    phoneShare.addReceived(shelf);
-                }
+                beginPhoneShare(false);
                 redraw();
                 return true;
             }
@@ -2687,11 +2719,34 @@ private:
         }
     }
 
+    void beginPhoneShare(bool allowPublic) {
+        phoneFocus = -1;
+        if (phoneShare.start(shelf, hwnd, settings.receiveFolder(), allowPublic) &&
+            !SetTimer(hwnd, phoneShareTimer, phoneShare.strict() ? 2 * 60 * 1000 : phoneShareLifetime, nullptr)) {
+            phoneShare.stop();
+            phoneShare.addReceived(shelf);
+        }
+    }
+
+    void runPhoneAction(PhoneAction action) {
+        switch (action) {
+        case PhoneAction::Finish: endPhoneShare(); break;
+        case PhoneAction::Copy: phoneShare.copyLink(hwnd); break;
+        case PhoneAction::Approve: phoneShare.decide(true); break;
+        case PhoneAction::Decline: phoneShare.decide(false); break;
+        case PhoneAction::NetworkSettings:
+            ShellExecuteW(hwnd, L"open", L"ms-settings:network", nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case PhoneAction::AllowPublic: beginPhoneShare(true); break;
+        }
+    }
+
     void endPhoneShare() {
         KillTimer(hwnd, phoneShareTimer);
         phoneShare.stop();
         phoneShare.addReceived(shelf);
         phonePanel = false;
+        phoneFocus = -1;
     }
 
     void scheduleFocus() {
@@ -2993,6 +3048,21 @@ private:
             }
             return 0;
         case WM_KEYDOWN:
+            if (phonePanel && wp == VK_TAB) {
+                constexpr int count = ARRAYSIZE(phoneButtons);
+                const int step = GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1;
+                int next = phoneFocus < 0 ? (step == 1 ? 0 : count - 1) : (phoneFocus + step) % count;
+                while (!phoneActionAvailable(phoneShare, static_cast<PhoneAction>(next))) next = (next + step) % count;
+                phoneFocus = next;
+                redraw();
+                return 0;
+            }
+            if (phonePanel && (wp == VK_RETURN || wp == VK_SPACE) && phoneFocus >= 0 &&
+                phoneActionAvailable(phoneShare, static_cast<PhoneAction>(phoneFocus))) {
+                if (!(lp & (1L << 30))) runPhoneAction(static_cast<PhoneAction>(phoneFocus));
+                redraw();
+                return 0;
+            }
             if (wp == VK_ESCAPE && manual) {
                 toggleByKey();
                 return 0;
@@ -3226,6 +3296,7 @@ private:
     FileShelf shelf;
     PhoneShare phoneShare;
     bool phonePanel{};
+    int phoneFocus{-1};
     ClipboardHistory clipboard;
     Widgets widgets;
     bool widgetsOpen{};

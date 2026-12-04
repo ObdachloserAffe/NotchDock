@@ -32,7 +32,7 @@ std::wstring containerName() {
 void deleteKey(NCRYPT_KEY_HANDLE key) {
     const auto status = NCryptDeleteKey(key, NCRYPT_SILENT_FLAG);
     if (status != ERROR_SUCCESS) {
-        diagnostics::log(diagnostics::Event::TransferWorker, diagnostics::Domain::HResult,
+        diagnostics::log(diagnostics::Event::TransferKeyCleanup, diagnostics::Domain::HResult,
                          static_cast<uint32_t>(status));
         NCryptFreeObject(key);
     }
@@ -199,7 +199,11 @@ bool Certificate::create(IN_ADDR address) {
 
 void cleanStaleKeys() {
     NCRYPT_PROV_HANDLE provider{};
-    if (NCryptOpenStorageProvider(&provider, MS_KEY_STORAGE_PROVIDER, 0) != ERROR_SUCCESS) return;
+    const auto opened = NCryptOpenStorageProvider(&provider, MS_KEY_STORAGE_PROVIDER, 0);
+    if (opened != ERROR_SUCCESS) {
+        diagnostics::log(diagnostics::Event::TransferKeyCleanup, diagnostics::Domain::HResult, static_cast<uint32_t>(opened));
+        return;
+    }
     PVOID cursor{};
     NCryptKeyName* entry{};
     std::vector<std::wstring> obsolete;
@@ -210,14 +214,14 @@ void cleanStaleKeys() {
         NCryptFreeBuffer(entry);
     }
     if (status != NTE_NO_MORE_ITEMS)
-        diagnostics::log(diagnostics::Event::TransferWorker, diagnostics::Domain::HResult, static_cast<uint32_t>(status));
+        diagnostics::log(diagnostics::Event::TransferKeyCleanup, diagnostics::Domain::HResult, static_cast<uint32_t>(status));
     if (cursor) NCryptFreeBuffer(cursor);
     for (const auto& name : obsolete) {
         NCRYPT_KEY_HANDLE handle{};
         status = NCryptOpenKey(provider, &handle, name.c_str(), 0, NCRYPT_SILENT_FLAG);
         if (status == ERROR_SUCCESS) deleteKey(handle);
         else if (status != NTE_BAD_KEYSET)
-            diagnostics::log(diagnostics::Event::TransferWorker, diagnostics::Domain::HResult, static_cast<uint32_t>(status));
+            diagnostics::log(diagnostics::Event::TransferKeyCleanup, diagnostics::Domain::HResult, static_cast<uint32_t>(status));
     }
     NCryptFreeObject(provider);
 }

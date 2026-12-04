@@ -5,6 +5,7 @@
 #include "clock_glyphs.h"
 #include "lyrics.h"
 #include "phone_devices.h"
+#include "phone_security.h"
 #include "transfer_address.h"
 #include "phone_share.h"
 #include "transfer_filenames.h"
@@ -14,6 +15,89 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+#include <random>
+
+TEST_CASE("Phone policy requires one-session consent on unknown and public networks") {
+    using namespace phone_security;
+    Settings prefs{};
+    CHECK(decide(Network::Public, prefs) == Action::Ask);
+    CHECK(decide(Network::Unknown, prefs) == Action::Ask);
+    CHECK(decide(Network::Private, prefs) == Action::Normal);
+    CHECK(decide(Network::Domain, prefs) == Action::Normal);
+    CHECK(decide(Network::Public, prefs, true) == Action::Strict);
+    CHECK(decide(Network::Unknown, prefs, true) == Action::Strict);
+    CHECK(decide(Network::Public, prefs) == Action::Ask);
+    prefs.publicMode = PublicMode::Block;
+    CHECK(decide(Network::Public, prefs, true) == Action::Block);
+    prefs = {PublicMode::AllowStrict, StrictMode::Off, true};
+    CHECK(decide(Network::Public, prefs) == Action::Strict);
+    CHECK(decide(Network::Unknown, prefs) == Action::Ask);
+    prefs.strictMode = StrictMode::On;
+    CHECK(decide(Network::Private, prefs) == Action::Strict);
+    CHECK(changed(Network::Private, Network::Public));
+    CHECK(changed(Network::Private, Network::Unknown));
+    CHECK_FALSE(changed(Network::Private, Network::Private));
+}
+
+TEST_CASE("Strict transfers require confirmation, limit peers and end their budget after one file") {
+    using namespace phone_security;
+    CHECK(mayAuthorize(true, true, true));
+    CHECK_FALSE(mayAuthorize(true, true, false));
+    CHECK_FALSE(mayAuthorize(true, false, true));
+    CHECK(mayAuthorize(false, true, false));
+    CHECK(peerAllowed(true, false, 1, 2));
+    CHECK(peerAllowed(true, true, 1, 1));
+    CHECK_FALSE(peerAllowed(true, true, 1, 2));
+    constexpr auto strict = limits(true);
+    CHECK(strict.minutes == 2);
+    CHECK(strict.digits == 8);
+    CHECK(strict.failures == 3);
+    CHECK(withinBudget(strict, 0, 0, strict.bytes));
+    CHECK_FALSE(withinBudget(strict, 0, 1, 1));
+    CHECK_FALSE(withinBudget(strict, 0, 0, strict.bytes + 1));
+    CHECK_FALSE(withinBudget(limits(false), UINT64_MAX, 0, 10));
+}
+
+TEST_CASE("Phone uploads reject executable extensions and stream names") {
+    using phone_security::allowedFile;
+    for (auto file : {L"tool.EXE", L"foto.jpg.exe", L"report.docm . ", L"package.MSIX",
+                      L"test.cmd.", L"image.iso ", L"datei.txt:evil.exe"})
+        CHECK_FALSE(allowedFile(file, false));
+    CHECK(allowedFile(L"photo.jpeg", false));
+    CHECK(allowedFile(L"tool.exe", true));
+    CHECK_FALSE(allowedFile(L"datei.txt:evil.exe", true));
+    CHECK(transfer_filenames::uploadName("datei.txt%3Aevil.exe", true).empty());
+}
+
+TEST_CASE("Deterministic phone HTTP mutations preserve parser and basename invariants") {
+    constexpr std::string_view seeds[]{
+        "POST /token/upload HTTP/1.1\r\nHost: local\r\nOrigin: https://local\r\n"
+        "X-NotchDock-Filename: photo.jpg\r\nContent-Length: 4\r\n\r\nFILE",
+        "GET /token/../upload HTTP/1.1\r\nHost: local\r\nHost: other\r\n\r\n",
+        "POST /token/upload HTTP/1.1\r\nHost: local\r\n"
+        "Content-Type: multipart/form-data; boundary=a\r\nContent-Length: 26\r\n\r\n--a\r\n",
+        "POST /token/upload HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\nTOOLONG"
+    };
+    std::mt19937 random(0x4e6f7463);
+    for (unsigned i = 0; i < 4096; ++i) {
+        std::string request(seeds[random() % std::size(seeds)]);
+        switch (random() % 3) {
+        case 0: request.resize(random() % request.size()); break;
+        case 1: request[random() % request.size()] = static_cast<char>(random() & 255); break;
+        case 2: request.insert(random() % request.size(), random() % 8400, 'x'); break;
+        }
+        const auto parsed = transfer_request::parse(request);
+        if (!parsed) continue;
+        CHECK(parsed->target.find("..") == parsed->target.npos);
+        CHECK(parsed->body.size() <= parsed->contentLength.value_or(0));
+        if (!parsed->filename.empty()) {
+            const auto name = transfer_filenames::uploadName(parsed->filename, true);
+            CHECK(name.find_first_of(L"/\\:") == name.npos);
+            CHECK(name != L".");
+            CHECK(name != L"..");
+        }
+    }
+}
 
 TEST_CASE("Phone server selects private networks and accepts only on-link private peers") {
     using namespace transfer_address;

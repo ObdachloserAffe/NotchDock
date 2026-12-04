@@ -5,6 +5,7 @@
 
 #include "phone_share.h"
 #include "phone_devices.h"
+#include "phone_security.h"
 #include "diagnostics.h"
 #include "transfer_address.h"
 #include "transfer_tls.h"
@@ -102,34 +103,37 @@ std::string escapeHtml(std::string_view text) {
 
 std::wstring receiveDirectory(const std::wstring& custom) {
     std::error_code error;
+    std::filesystem::path folder;
     if (!custom.empty()) {
-        const std::filesystem::path folder(custom);
-        return folder.is_absolute() && std::filesystem::is_directory(folder, error)
-            ? custom : std::wstring{};
+        folder = custom;
+        if (!folder.is_absolute() || !std::filesystem::is_directory(folder, error)) return {};
+    } else {
+        PWSTR downloads{};
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &downloads))) return {};
+        folder = std::filesystem::path(downloads) / L"NotchDock";
+        CoTaskMemFree(downloads);
     }
-    // Honor Windows' configured Downloads folder, including redirected or synced locations.
-    PWSTR downloads{};
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &downloads))) return {};
-    auto folder = std::filesystem::path(downloads) / L"NotchDock";
-    CoTaskMemFree(downloads);
+    folder /= L"Eingang";
     std::filesystem::create_directories(folder, error);
-    if (error || !std::filesystem::is_directory(folder, error)) return {};
+    const auto flags = GetFileAttributesW(folder.c_str());
+    if (error || flags == INVALID_FILE_ATTRIBUTES || !(flags & FILE_ATTRIBUTE_DIRECTORY) ||
+        (flags & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
     return folder.native();
 }
 
 constexpr uint64_t uploadLimit = 256ull * 1024 * 1024;
-constexpr uint64_t sessionLimit = 1024ull * 1024 * 1024;
-constexpr size_t sessionFileLimit = 100;
+constexpr int acceptedDecision = 10, declinedDecision = 11;
 using Clock = std::chrono::steady_clock;
 
-std::string pairingCode() {
-    // Reject the short remainder to give every six-digit code the same probability.
+std::string pairingCode(unsigned digits) {
+    const uint32_t range = digits == 8 ? 100000000 : 1000000;
+    const uint32_t limit = UINT32_MAX - UINT32_MAX % range;
     uint32_t value{};
     do {
         if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&value), sizeof(value),
                             BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return {};
-    } while (value >= 4294000000u);
-    return std::to_string(1000000u + value % 1000000u).substr(1);
+    } while (value >= limit);
+    return std::to_string(range + value % range).substr(1);
 }
 
 std::string token() {
@@ -195,6 +199,12 @@ struct PhoneShare::State {
     Address address;
     std::unique_ptr<transfer_tls::Certificate> tls;
     std::wstring shownUrl, shownFingerprint;
+    phone_security::Network network{};
+    bool strictMode{}, allowAllTypes{};
+    std::atomic_bool networkLost{};
+    std::atomic_bool transferred{};
+    std::mutex peerLock;
+    std::wstring shownPeer;
     std::string path, authority, origin, pin, browserToken;
     std::wstring shownPin;
     Clock::time_point expires{};
@@ -215,18 +225,22 @@ struct PhoneShare::State {
     std::atomic_bool finished{};
     std::atomic_bool addressLost{};
     std::vector<std::wstring> received;
-    uint64_t receivedBytes{};
-    size_t receivedFiles{};
+    uint64_t transferredBytes{};
+    size_t transferredFiles{};
     std::jthread worker;
     struct HandshakeBudget { uint32_t peer; Clock::time_point retry; unsigned failures; };
     std::vector<HandshakeBudget> handshakes;
 
-    void requestStop() {
-        if (!worker.joinable()) return;
-        worker.request_stop();
+    void interrupt() {
         SetEvent(closing);
         const std::lock_guard lock(connectionLock);
         if (connection != INVALID_SOCKET) shutdown(connection, SD_BOTH);
+    }
+
+    void requestStop() {
+        if (!worker.joinable()) return;
+        worker.request_stop();
+        interrupt();
     }
 
     static void CALLBACK addressChanged(void* context, PMIB_UNICASTIPADDRESS_ROW row,
@@ -238,12 +252,26 @@ struct PhoneShare::State {
             row->OnLinkPrefixLength == self.address.prefix &&
             (row->DadState == IpDadStatePreferred || row->DadState == IpDadStateDeprecated)) return;
         if (self.addressLost.exchange(true)) return;
-        SetEvent(self.closing);
-        {
-            const std::lock_guard lock(self.connectionLock);
-            if (self.connection != INVALID_SOCKET) shutdown(self.connection, SD_BOTH);
-        }
+        self.interrupt();
         PostMessageW(self.owner, PhoneShare::receivedMessage, 0, 0);
+    }
+
+    void monitorNetwork(std::stop_token stop) {
+        const auto apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(apartment)) {
+            networkLost = true;
+            interrupt();
+            return;
+        }
+        while (!stop.stop_requested() && WaitForSingleObject(closing, 1000) == WAIT_TIMEOUT) {
+            if (phone_security::changed(network, phone_security::category(address.interfaceId.Value))) {
+                networkLost = true;
+                interrupt();
+                PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+                break;
+            }
+        }
+        CoUninitialize();
     }
 
     bool watchAddress() {
@@ -299,6 +327,8 @@ struct PhoneShare::State {
     }
 
     void download(transfer_tls::Stream& stream, File& file, std::stop_token stop) {
+        if (!phone_security::withinBudget(phone_security::limits(strictMode), transferredBytes, transferredFiles, file.size))
+            return reply(stream, "413 Content Too Large", "Transferlimit dieser Sitzung erreicht.", stop);
         const auto header = headers("200 OK", "application/octet-stream", file.size) +
             "Content-Disposition: attachment; filename=\"download\"; filename*=UTF-8''" +
             encodeFilename(file.name) + "\r\n\r\n";
@@ -312,12 +342,18 @@ struct PhoneShare::State {
                 !stream.write({buffer.data(), read})) return;
             remaining -= read;
         }
+        if (!remaining) {
+            transferredBytes += file.size;
+            ++transferredFiles;
+            transferred = true;
+        }
     }
 
     void upload(transfer_tls::Stream& stream, const transfer_request::Request& request, std::stop_token stop) {
         const auto reply = [&](std::string_view status) {
             std::string_view message = "Ungueltiger oder abgebrochener Upload.";
-            if (status.starts_with("413")) message = "Upload-Limit erreicht (256 MB pro Datei, 1 GB und 100 Dateien pro Sitzung).";
+            if (status.starts_with("413")) message = "Upload-Limit dieser Sitzung erreicht.";
+            if (status.starts_with("415")) message = "Dateityp aus Sicherheitsgr\xC3\xBCnden nicht erlaubt";
             if (status.starts_with("503")) message = "Der Empfangsordner ist nicht verfuegbar.";
             if (status.starts_with("507")) message = "Datei konnte nicht gespeichert werden.";
             if (status.starts_with("422")) message = "Herkunftsschutz nicht verfuegbar. Datei verworfen.";
@@ -327,9 +363,11 @@ struct PhoneShare::State {
         };
         const auto size = request.contentLength.value_or(0);
         auto body = request.body;
-        const auto name = uploadName(request.filename);
-        if (!request.contentLength || name.empty()) return reply("400 Bad Request");
-        if (size > uploadLimit || size > sessionLimit - receivedBytes || receivedFiles >= sessionFileLimit)
+        const auto name = uploadName(request.filename, true);
+        if (!request.contentLength || request.filename.empty()) return reply("400 Bad Request");
+        if (!phone_security::allowedFile(name, allowAllTypes)) return reply("415 Unsupported Media Type");
+        if (size > uploadLimit ||
+            !phone_security::withinBudget(phone_security::limits(strictMode), transferredBytes, transferredFiles, size))
             return reply("413 Content Too Large");
         if (receiveFolder.empty()) return reply("503 Service Unavailable");
 
@@ -392,7 +430,7 @@ struct PhoneShare::State {
             PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
             return reply("422 Unprocessable Content");
         }
-        if (stop.stop_requested() || addressLost || Clock::now() >= expires) {
+        if (stop.stop_requested() || addressLost || networkLost || Clock::now() >= expires) {
             return;
         }
         if (!MoveFileExW(temp.c_str(), destination.c_str(), 0)) {
@@ -406,8 +444,9 @@ struct PhoneShare::State {
             const std::scoped_lock lock(receivedLock);
             received.push_back(destination.native());
         }
-        ++receivedFiles;
-        receivedBytes += size;
+        ++transferredFiles;
+        transferredBytes += size;
+        transferred = true;
         PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
         reply("201 Created");
     }
@@ -415,26 +454,27 @@ struct PhoneShare::State {
     bool confirm(PhoneShare::Approval action, std::stop_token stop) {
         ResetEvent(decision);
         prompt = static_cast<int>(action);
-        constexpr int accepted = 3;
         const HANDLE events[]{closing, decision};
         const auto limit = std::min(expires, Clock::now() + std::chrono::seconds(25));
         if (PostMessageW(owner, PhoneShare::receivedMessage, 0, 0)) {
             const auto time = std::chrono::ceil<std::chrono::milliseconds>(limit - Clock::now()).count();
             if (time > 0) WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, static_cast<DWORD>(time));
         }
-        const bool allow = prompt.exchange(0) == accepted && !stop.stop_requested() && Clock::now() < limit;
+        const bool allow = prompt.exchange(0) == acceptedDecision && !stop.stop_requested() &&
+            !addressLost && !networkLost && Clock::now() < limit;
         PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
         return allow;
     }
 
     void authorize(transfer_tls::Stream& stream, uint32_t peer, std::stop_token stop, const std::string& device = {}) {
-        if (stop.stop_requested() || addressLost || Clock::now() >= expires) return;
+        if (stop.stop_requested() || addressLost || networkLost || Clock::now() >= expires) return;
         pairedAddress = peer;
         paired = true;
         PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
         stream.write( headers(device.empty() ? "204 No Content" : "200 OK", "text/plain", device.size()) +
             "Set-Cookie: nd_session=" + browserToken + "; Path=" + path +
-            "; Secure; HttpOnly; SameSite=Strict; Max-Age=300\r\n\r\n" + device);
+            "; Secure; HttpOnly; SameSite=Strict; Max-Age=" + std::to_string(phone_security::limits(strictMode).minutes * 60) +
+            "\r\n\r\n" + device);
     }
 
     void request(transfer_tls::Stream& stream, uint32_t peer, std::stop_token stop) {
@@ -456,7 +496,7 @@ struct PhoneShare::State {
         const auto url = request->target;
         const bool post = request->post;
         auto cookie = request->cookie;
-        if (addressLost || Clock::now() >= expires) return;
+        if (addressLost || networkLost || Clock::now() >= expires) return;
         if (url.size() < path.size() || !transfer_request::secretMatches(url.substr(0, path.size()), path) ||
             (url.size() > path.size() && url[path.size()] != '/'))
             return reply(stream, "404 Not Found", "Freigabe nicht gefunden.", stop);
@@ -468,11 +508,12 @@ struct PhoneShare::State {
             if (request->contentLength.value_or(0) != 0)
                 return reply(stream, "400 Bad Request", "Ungueltige HTTP-Anfrage.", stop);
             if (paired) return reply(stream, "409 Conflict", "Freigabe ist bereits gekoppelt.", stop);
-            if (attempts.locked())
+            const auto maximum = phone_security::limits(strictMode).failures;
+            if (attempts.failures >= maximum)
                 return reply(stream, "429 Too Many Requests", "Kopplung gesperrt. Am PC eine neue Freigabe starten.", stop);
             const auto invalid = [&](bool device) {
                 attempts.fail();
-                if (attempts.locked()) {
+                if (attempts.failures >= maximum) {
                     pairingLocked = true;
                     PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
                     return reply(stream, "429 Too Many Requests", "Kopplung gesperrt. Am PC eine neue Freigabe starten.", stop);
@@ -482,7 +523,7 @@ struct PhoneShare::State {
             };
             const auto prefs = phone_devices::preferences();
             if (route == "/device") {
-                if (!prefs.remember)
+                if (strictMode || !prefs.remember)
                     return reply(stream, "403 Forbidden", "Gemerkte Ger\xC3\xA4te sind am PC deaktiviert.", stop);
                 const auto hash = phone_devices::tokenHash(request->device);
                 const auto kind = hash ? phone_devices::known(*hash) : std::nullopt;
@@ -502,7 +543,24 @@ struct PhoneShare::State {
                 connectedKind = static_cast<int>(*kind);
                 return authorize(stream, peer, stop, next);
             }
-            if (!transfer_request::pinMatches(request->pin, pin)) return invalid(false);
+            const bool pinValid = transfer_request::secretMatches(request->pin, pin);
+            if (!pinValid) return invalid(false);
+            if (strictMode) {
+                char text[INET_ADDRSTRLEN]{};
+                IN_ADDR addressValue{};
+                addressValue.s_addr = peer;
+                if (!InetNtopA(AF_INET, &addressValue, text, ARRAYSIZE(text)))
+                    return reply(stream, "403 Forbidden", "Ger\xC3\xA4t nicht identifizierbar.", stop);
+                {
+                    const std::lock_guard lock(peerLock);
+                    shownPeer.assign(text, text + std::strlen(text));
+                    shownPeer += L" \u00B7 ";
+                    shownPeer += phone_devices::name(phone_devices::classify(request->agent));
+                }
+                if (!phone_security::mayAuthorize(true, pinValid, confirm(PhoneShare::Approval::Strict, stop)))
+                    return reply(stream, "403 Forbidden", "Am PC nicht zugelassen.", stop);
+                return authorize(stream, peer, stop);
+            }
             const bool optedIn = request->remember == "1";
             if (prefs.remember && optedIn) {
                 const bool approved = confirm(PhoneShare::Approval::Remember, stop);
@@ -549,10 +607,11 @@ struct PhoneShare::State {
                 "<h1>Handy-Transfer</h1><p>Nur im vertrauenswuerdigen lokalen Netz verwenden. "
                 "Die Browserwarnung ist erwartbar: NotchDock nutzt ein eigenes, nur f&uuml;r diese Sitzung erzeugtes Zertifikat.</p>";
             if (!authorized) {
-                const bool remembering = phone_devices::preferences().remember;
-                body += "<h2>Browser koppeln</h2><p>Gib den sechsstelligen Code aus NotchDock ein.</p>"
+                const bool remembering = !strictMode && phone_devices::preferences().remember;
+                const auto digits = std::to_string(phone_security::limits(strictMode).digits);
+                body += "<h2>Browser koppeln</h2><p>Gib den Code aus NotchDock ein.</p>"
                     "<form><input aria-label=Kopplungscode inputmode=numeric autocomplete=off "
-                    "pattern='[0-9]{6}' maxlength=6 required> <button>Koppeln</button>";
+                    "pattern='[0-9]{" + digits + "}' maxlength=" + digits + " required> <button>Koppeln</button>";
                 if (remembering)
                     body += "<p><label><input type=checkbox id=remember> Dieses Ger&auml;t merken</label></p>";
                 body += "</form>"
@@ -581,7 +640,8 @@ struct PhoneShare::State {
                 if (receiveFolder.empty()) body += "<p>Der Empfangsordner am PC ist nicht verfuegbar.</p>";
                 else body += "<p>Ziel am PC: " + escapeHtml(utf8(receiveFolder)) +
                     ". Der Ordner kann synchronisiert werden. Dateien ohne Windows-Herkunftsmarkierung werden verworfen.</p>";
-                body += "<form><input type=file multiple required> <button>Senden</button></form>"
+                body += std::string("<form><input type=file ") + (strictMode ? "" : "multiple ") +
+                    "required> <button>Senden</button></form>"
                     "<p role=status aria-live=polite></p><h2>Vom PC herunterladen</h2>";
                 if (files.empty()) body += "<p>Keine Dateien vom PC freigegeben.</p>";
                 for (size_t i = 0; i < files.size(); ++i) {
@@ -626,8 +686,8 @@ struct PhoneShare::State {
             const auto wait = std::chrono::ceil<std::chrono::milliseconds>(expires - Clock::now()).count();
             if (wait <= 0 || WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE,
                     static_cast<DWORD>(wait)) != WAIT_OBJECT_0 + 1) return;
-            WSANETWORKEVENTS network{};
-            if (WSAEnumNetworkEvents(listener, ready, &network) == SOCKET_ERROR) return;
+            WSANETWORKEVENTS eventsReady{};
+            if (WSAEnumNetworkEvents(listener, ready, &eventsReady) == SOCKET_ERROR) return;
             while (!stop.stop_requested() && !addressLost && Clock::now() < expires) {
                 sockaddr_in peer{};
                 int length = sizeof(peer);
@@ -638,7 +698,9 @@ struct PhoneShare::State {
                     connection = client;
                 }
                 const auto local = ntohl(address.endpoint.sin_addr.s_addr);
-                if (!addressLost && transfer_address::peerAllowed(local, ntohl(peer.sin_addr.s_addr), address.prefix)) {
+                if (!addressLost && !networkLost &&
+                    phone_security::peerAllowed(strictMode, paired, pairedAddress, peer.sin_addr.s_addr) &&
+                    transfer_address::peerAllowed(local, ntohl(peer.sin_addr.s_addr), address.prefix)) {
                     if (!stop.stop_requested() && WSAEventSelect(client, nullptr, 0) == 0) {
                         try {
                             const auto now = Clock::now();
@@ -664,6 +726,7 @@ struct PhoneShare::State {
                     connection = INVALID_SOCKET;
                     closesocket(client);
                 }
+                if (strictMode && transferred) return;
             }
         }
     }
@@ -675,19 +738,30 @@ void PhoneShare::cleanStaleKeys() { transfer_tls::cleanStaleKeys(); }
 
 bool PhoneShare::copyLink(HWND owner) const {
     if (!state || state->finished || state->addressLost || !OpenClipboard(owner)) return false;
-    const auto size = (state->shownUrl.size() + 1) * sizeof(wchar_t);
-    const HGLOBAL text = GlobalAlloc(GMEM_MOVEABLE, size);
-    void* bytes = text ? GlobalLock(text) : nullptr;
-    if (bytes) {
-        std::memcpy(bytes, state->shownUrl.c_str(), size);
-        GlobalUnlock(text);
-    }
-    const bool copied = bytes && EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, text);
-    if (!copied && text) GlobalFree(text);
+    const auto put = [](UINT format, const void* value, size_t size) {
+        if (!format) return false;
+        const HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, size);
+        void* bytes = data ? GlobalLock(data) : nullptr;
+        if (bytes) {
+            std::memcpy(bytes, value, size);
+            GlobalUnlock(data);
+            if (SetClipboardData(format, data)) return true;
+        }
+        if (data) GlobalFree(data);
+        return false;
+    };
+    const DWORD exclude = 1, no = 0;
+    const bool copied = EmptyClipboard() &&
+        put(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), &exclude, sizeof(exclude)) &&
+        put(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), &no, sizeof(no)) &&
+        put(RegisterClipboardFormatW(L"CanUploadToCloudClipboard"), &no, sizeof(no)) &&
+        put(CF_UNICODETEXT, state->shownUrl.c_str(), (state->shownUrl.size() + 1) * sizeof(wchar_t));
     CloseClipboard();
     return copied;
 }
 void PhoneShare::stop() {
+    askPublic = false;
+    blockedPublic = false;
     if (!state) return;
     state->requestStop();
     stopping.push_back(std::move(state));
@@ -704,9 +778,14 @@ void PhoneShare::addReceived(FileShelf& shelf) {
     };
     if (state) {
         drain(*state);
-        if (state->addressLost) {
+        if (state->addressLost || state->networkLost) {
             stop();
-            failure = L"Die Netzwerkadresse hat sich ge\u00E4ndert. Bitte eine neue Freigabe starten.";
+            failure = L"Das Netzwerk hat sich ge\u00E4ndert. Bitte eine neue Freigabe starten.";
+        } else if (state->finished) {
+            const bool completed = state->strictMode && state->transferred;
+            stop();
+            failure = completed ? L"Datei \u00FCbertragen. Die einmalige Freigabe ist beendet." :
+                                  L"Die Freigabe ist beendet oder abgelaufen.";
         }
     }
     std::erase_if(stopping, [&](const auto& session) {
@@ -729,12 +808,13 @@ std::wstring PhoneShare::status() const {
 PhoneShare::Approval PhoneShare::approval() const {
     if (!state) return Approval::None;
     const auto value = state->prompt.load();
-    return value == 1 || value == 2 ? static_cast<Approval>(value) : Approval::None;
+    return value >= 1 && value <= 3 ? static_cast<Approval>(value) : Approval::None;
 }
 
 void PhoneShare::decide(bool allow) {
     int current = static_cast<int>(approval());
-    if (current && state->prompt.compare_exchange_strong(current, allow ? 3 : 4)) SetEvent(state->decision);
+    if (current && state->prompt.compare_exchange_strong(current, allow ? acceptedDecision : declinedDecision))
+        SetEvent(state->decision);
 }
 
 bool PhoneShare::knownConnected() const {
@@ -746,7 +826,16 @@ std::wstring_view PhoneShare::fingerprint() const {
     return state ? std::wstring_view(state->shownFingerprint) : std::wstring_view{};
 }
 
-bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder) {
+bool PhoneShare::strict() const { return state && state->strictMode; }
+
+std::wstring PhoneShare::peerLabel() const {
+    if (!state) return {};
+    const std::lock_guard lock(state->peerLock);
+    return state->shownPeer;
+}
+
+bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder, bool publicPermission) {
+    const bool previouslyAsked = askPublic;
     stop();
     failure.clear();
     if (std::ranges::any_of(stopping, [](const auto& session) { return !session->finished.load(); })) {
@@ -762,6 +851,22 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
         failure = L"Kein lokales WLAN oder Ethernet gefunden.";
         return false;
     }
+    const auto policy = phone_security::load();
+    pending->network = phone_security::category(pending->address.interfaceId.Value);
+    const bool allowedOnce = publicPermission && previouslyAsked &&
+        askedAdapter == pending->address.interfaceId.Value &&
+        askedAddress == pending->address.endpoint.sin_addr.s_addr;
+    const auto action = phone_security::decide(pending->network, policy, allowedOnce);
+    if (action == phone_security::Action::Ask || action == phone_security::Action::Block) {
+        askedAdapter = pending->address.interfaceId.Value;
+        askedAddress = pending->address.endpoint.sin_addr.s_addr;
+        askPublic = action == phone_security::Action::Ask;
+        blockedPublic = true;
+        failure = L"\u00D6ffentliches oder unbekanntes Netz. Handy-Transfer ist gesperrt.";
+        return false;
+    }
+    pending->strictMode = action == phone_security::Action::Strict;
+    pending->allowAllTypes = policy.allTypes && !pending->strictMode;
     failure = L"Lokale Freigabe konnte nicht gestartet werden.";
     auto& endpoint = pending->address.endpoint;
     pending->tls = std::make_unique<transfer_tls::Certificate>();
@@ -787,7 +892,8 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
     if (!InetNtopA(AF_INET, &endpoint.sin_addr, host, ARRAYSIZE(host))) return false;
     const auto secret = qrToken();
     pending->browserToken = token();
-    pending->pin = pairingCode();
+    const auto limits = phone_security::limits(pending->strictMode);
+    pending->pin = pairingCode(limits.digits);
     if (secret.empty() || pending->browserToken.empty() || pending->pin.empty()) return false;
     pending->shownPin.assign(pending->pin.begin(), pending->pin.end());
     pending->authority = std::string(host) + ":" + std::to_string(ntohs(endpoint.sin_port));
@@ -796,7 +902,7 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
         failure = L"Die Netzwerkadresse ist nicht mehr verf\u00FCgbar. Bitte erneut versuchen.";
         return false;
     }
-    pending->expires = Clock::now() + std::chrono::minutes(5);
+    pending->expires = Clock::now() + std::chrono::minutes(limits.minutes);
     pending->path = "/" + secret;
     const auto link = transfer_address::httpsLink(pending->authority, secret);
     pending->shownUrl.assign(link.begin(), link.end());
@@ -807,7 +913,9 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
                 if (!stop.stop_requested()) {
                     server->receiveFolder = receiveDirectory(receiveFolder);
                     server->addFiles(snapshot, stop);
+                    std::jthread monitor([server](std::stop_token watch) { server->monitorNetwork(watch); });
                     server->serve(stop);
+                    SetEvent(server->closing);
                 }
             } catch (...) { diagnostics::log(diagnostics::Event::TransferWorker, diagnostics::Domain::Internal, 1); }
             closesocket(std::exchange(server->listener, INVALID_SOCKET));

@@ -9,7 +9,7 @@ enum class Event {
     MediaOperation, LyricsTransport, LyricsHttp, LyricsResponse, LyricsWorker,
     ClipboardBusy, ClipboardPreview, ClipboardWorker, ClipboardRestore,
     RadioEnumeration, BrightnessWorker, CameraCapture, MicMute, RecorderFailure,
-    TransferRequest, TransferWorker, TransferMarker
+    TransferRequest, TransferWorker, TransferMarker, TransferKeyCleanup
 };
 enum class Domain { Win32, HResult, Http, Internal };
 void log(Event event, Domain domain, std::uint32_t code) noexcept;

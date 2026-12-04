@@ -19,6 +19,7 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ### Added
 
+- Öffentliche und unbekannte Netze benötigen standardmäßig Zustimmung am PC. Der strenge Modus verwendet eine achtstellige PIN und endet nach einer Datei oder zwei Minuten. Handy-Uploads landen im Unterordner **Eingang** und filtern standardmäßig ausführbare und skriptfähige Dateitypen.
 - Der Handy-Transfer verwendet HTTPS mit eigenem Zertifikat pro Sitzung. Die Notch zeigt Fingerabdruck und vollständigen kopierbaren QR-Link.
 
 - Der Handy-Transfer kann Geräte nach Zustimmung im Browser und am PC merken. Weitere Sitzungen verwenden einen neuen QR-Code und rotieren das Geräte-Token. Die Geräte lassen sich in den Einstellungen verwalten.
