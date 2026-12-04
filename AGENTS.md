@@ -45,7 +45,6 @@ Alle genannten Dateien liegen relativ zum CMake-Projektordner.
 | `src/settings.*`, `src/palette.h` | Einstellungen, Seitenleiste und Kippschalter, Registry, Hotkey-Registrierung und Farbpaletten. |
 | `src/glass.h`, `src/glass_backdrop.h` | Gemeinsame Farb- und Randverläufe, Hintergrundabtastung, Weichzeichnung, Randverzerrung und Komposition. |
 | `src/dock.*` | Ersatz-Taskleiste mit nativem Windows-Start, Shell-Ereignisse, App-Symbole, Fensterliste, Netzwerk, Reservierung der Arbeitsfläche und Rückstellung über `--recover-taskbar`. |
-| `src/start_menu.*` | Verbliebene Quellen des bisherigen eigenen Startmenüs ohne Anbindung an die App. Der alte Wert `CustomStartMenu` wird ignoriert. |
 | `src/media.*`, `src/lyrics.*`, `src/volume.*` | Windows-Mediensteuerung, synchronisierte Texte und Audio-Endpunktlautstärke. |
 | `src/shelf.*`, `src/clipboard.*`, `src/phone_share.*`, `src/qr.cpp` | Dateiablage, Zwischenablageverlauf, lokaler Download und QR-Code. |
 | `src/widgets.*`, `src/controls.*`, `src/display_brightness.*` | Widget-Zustand und Messwerte, Radio- und Energieoptionen, Displayhelligkeit. |

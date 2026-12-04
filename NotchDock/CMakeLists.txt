@@ -5,9 +5,7 @@ add_executable(NotchDock WIN32 src/main.cpp src/media.cpp src/lyrics.cpp src/vol
 target_compile_features(NotchDock PRIVATE cxx_std_20)
 target_sources(NotchDock PRIVATE src/game_strip.cpp src/diagnostics.cpp)
 target_sources(NotchDock PRIVATE src/window_preview_capture.cpp src/window_switcher.cpp)
-target_sources(NotchDock PRIVATE src/start_menu.cpp)
 target_sources(NotchDock PRIVATE src/lyrics_parse.cpp)
-target_link_libraries(NotchDock PRIVATE comctl32)
 target_link_libraries(NotchDock PRIVATE d3d11)
 target_link_libraries(NotchDock PRIVATE pdh)
 target_compile_definitions(NotchDock PRIVATE
