@@ -12,6 +12,7 @@ AppId={{AC0AE498-BF46-4E42-87AF-70293EC7250C}
 AppName=NotchDock
 AppVersion={#AppVersion}
 AppPublisher=NotchDock
+LicenseFile=..\LICENSE
 VersionInfoVersion={#AppVersion}
 DefaultDirName={autopf}\NotchDock
 PrivilegesRequired=lowest
@@ -56,6 +57,7 @@ Name: "autostart"; Description: "{cm:Autostart}"; Flags: unchecked
 
 [Files]
 Source: "{#PayloadDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"
 
 [Icons]
 Name: "{userprograms}\NotchDock"; Filename: "{app}\{#AppExe}"; Tasks: startmenu
