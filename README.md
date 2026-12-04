@@ -31,3 +31,7 @@ Für ein **Update** führst du das neuere Setup aus. Zum **Deinstallieren** öff
 - **Songtexte.** Beim Öffnen der Songtextansicht fragt NotchDock Titel und Interpret beim Onlinedienst LRCLIB ab. Die Anzeige hängt davon ab, ob passende Texte verfügbar sind.
 - **Geräte.** Die Helligkeitssteuerung hängt von Bildschirm und Treiber ab. Kamera und Mikrofon benötigen die entsprechenden Windows-Berechtigungen. Bei Windows 10/11 N kann das Media Feature Pack nötig sein. [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-list-for-windows-n-editions)
 - **Aufnahmen.** MP4-Dateien findest du im Windows-Ordner **Videos** im Unterordner `IslandOverlay`. Die erreichbare Bildrate hängt vom System ab.
+
+## Lizenz
+
+NotchDock ist kostenlos und steht unter der [MIT-Lizenz](LICENSE).
