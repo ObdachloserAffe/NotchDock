@@ -304,13 +304,15 @@ public:
         const bool glass = appearance.surface == Appearance::Surface::Glass;
         glassBounds = {position.x, position.y, position.x + size.cx, position.y + size.cy};
         const float units = outline ? scale : 1.0f;
-        auto* panelBrush = glass ? glassBackground(background, right / units, bottom / units)
-                                 : brush.Get();
-        auto* rim = glass ? glassRim(right / units, bottom / units) : brush.Get();
         auto* live = glass ? liveGlassBackground(size.cx / units, size.cy / units) : nullptr;
+        auto* panelBrush = glass ? glassBackground(background, right / units, bottom / units, live != nullptr)
+                                 : brush.Get();
+        auto* rim = glass ? glassRim(right / units, bottom / units, live != nullptr) : brush.Get();
+        const float rimWidth = glass ? glass::liquid.rimWidth : 1.0f;
         if (backdrop) backdrop->SetOpacity(glass ? 0.16f : 1.0f);
         if (outline) {
             target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
+            if (live) drawGlassShadow([&](float stroke) { target->DrawGeometry(outline, brush.Get(), stroke / scale); });
             if (live) target->FillGeometry(outline, live);
             target->FillGeometry(outline, panelBrush);
             if (backdrop) {
@@ -318,9 +320,12 @@ public:
                 target->FillGeometry(outline, backdrop);
             }
             brush->SetColor(D2D1::ColorF(border));
-            target->DrawGeometry(outline, focused ? brush.Get() : rim, (glass ? 1.5f : 1.0f) / scale);
+            target->DrawGeometry(outline, focused ? brush.Get() : rim, rimWidth / scale);
         } else {
-            if (live) target->FillRoundedRectangle(pill, live);
+            if (live) {
+                drawGlassShadow([&](float stroke) { target->DrawRoundedRectangle(pill, brush.Get(), stroke); });
+                target->FillRoundedRectangle(pill, live);
+            }
             target->FillRoundedRectangle(pill, panelBrush);
             if (backdrop) {
                 sizeAlbumBackdrop(scale);
@@ -330,7 +335,7 @@ public:
                 target->PopAxisAlignedClip();
             }
             brush->SetColor(D2D1::ColorF(border));
-            target->DrawRoundedRectangle(pill, focused ? brush.Get() : rim, glass ? 1.5f : 1.0f);
+            target->DrawRoundedRectangle(pill, focused ? brush.Get() : rim, rimWidth);
         }
         target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
         const bool fadeContent = contentOpacity < 1.0f &&
@@ -518,12 +523,25 @@ private:
         return liveGlassBrush.Get();
     }
 
-    ID2D1Brush* glassBackground(unsigned color, float panelWidth, float panelHeight) {
-        if (!glassBrush || glassColor != color) {
+    template <typename Draw>
+    void drawGlassShadow(Draw draw) {
+        constexpr int passes = 3;
+        const auto color = brush->GetColor();
+        for (int i = passes; i > 0; --i) {
+            const float distance = static_cast<float>(i) / passes;
+            brush->SetColor(D2D1::ColorF(0, glass::liquid.shadowOpacity * (1.0f - distance / 2) / passes));
+            draw(2 * glass::liquid.shadowRadius * distance);
+        }
+        brush->SetColor(color);
+    }
+
+    ID2D1Brush* glassBackground(unsigned color, float panelWidth, float panelHeight, bool live) {
+        if (!glassBrush || glassColor != color || live != glassBrushLive) {
             glassBrush.Reset();
             glassColor = color;
+            glassBrushLive = live;
             glass::Stop colors[5];
-            glass::surfaceStops(color, colors);
+            glass::surfaceStops(color, colors, live);
             D2D1_GRADIENT_STOP stops[5];
             for (size_t i = 0; i < ARRAYSIZE(stops); ++i)
                 stops[i] = {colors[i].position, D2D1::ColorF(colors[i].color, colors[i].opacity)};
@@ -535,15 +553,18 @@ private:
             }
         }
         if (!glassBrush) return brush.Get();
-        glassBrush->SetEndPoint({panelWidth * 0.25f, panelHeight});
+        glassBrush->SetEndPoint({panelWidth * (live ? glass::liquid.surfaceAngle : glass::fallbackSurfaceAngle),
+                                 panelHeight});
         return glassBrush.Get();
     }
 
-    ID2D1Brush* glassRim(float panelWidth, float panelHeight) {
-        if (!rimBrush) {
+    ID2D1Brush* glassRim(float panelWidth, float panelHeight, bool live) {
+        if (!rimBrush || live != glassRimLive) {
+            rimBrush.Reset();
+            glassRimLive = live;
             D2D1_GRADIENT_STOP stops[ARRAYSIZE(glass::rimStops)];
             for (size_t i = 0; i < ARRAYSIZE(stops); ++i) {
-                const auto& stop = glass::rimStops[i];
+                const auto& stop = glass::edgeStops(live)[i];
                 stops[i] = {stop.position, D2D1::ColorF(stop.color, stop.opacity)};
             }
             ComPtr<ID2D1GradientStopCollection> collection;
@@ -554,7 +575,8 @@ private:
             }
         }
         if (!rimBrush) return brush.Get();
-        rimBrush->SetEndPoint({panelWidth * 0.48f, panelHeight});
+        rimBrush->SetEndPoint({panelWidth * (live ? glass::liquid.rimAngle : glass::fallbackRimAngle),
+                               panelHeight});
         return rimBrush.Get();
     }
 
@@ -1678,6 +1700,7 @@ private:
     glass::AsyncBackdrop liveGlass;
     RECT glassBounds{};
     ComPtr<ID2D1LinearGradientBrush> rimBrush;
+    bool glassBrushLive{}, glassRimLive{};
     unsigned glassColor{};
     std::optional<unsigned> visualizerAccent;
     ComPtr<ID2D1BitmapBrush> albumBrush;

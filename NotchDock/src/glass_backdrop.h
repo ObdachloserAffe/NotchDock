@@ -1,7 +1,7 @@
 #pragma once
 
 #include "glass.h"
-#include <array>
+
 #include <cmath>
 #include <memory>
 #include <condition_variable>
@@ -19,8 +19,9 @@ public:
         const int width = area.right - area.left;
         const int height = area.bottom - area.top;
         if (width <= 0 || height <= 0) return false;
-        const int w = std::max(2, (width + 2) / 3);
-        const int h = std::max(2, (height + 2) / 3);
+        constexpr int divisor = liquid.captureDivisor;
+        const int w = std::max(2, (width + divisor - 1) / divisor);
+        const int h = std::max(2, (height + divisor - 1) / divisor);
         const bool moved = !EqualRect(&bounds, &area) || dpi != previousDpi;
         if (w != columns || h != rows) {
             frame = std::make_unique<Frame>(w, h);
@@ -44,15 +45,24 @@ public:
             [](unsigned a, unsigned b) { return (a & 0xFFFFFF) == (b & 0xFFFFFF); })) return false;
         source.assign(frame->pixels, frame->pixels + count);
         image.resize(count);
+        if (lensX.size() != static_cast<size_t>(w) || lensY.size() != static_cast<size_t>(h) ||
+            dpi != previousDpi) {
+            const float units = static_cast<float>(dpi) / (96 * divisor);
+            buildLens(lensX, w, liquid.lensWidthX * units, liquid.lensShiftX * units);
+            buildLens(lensY, h, liquid.lensWidthY * units, liquid.lensShiftY * units);
+        }
         bounds = area;
         previousDpi = dpi;
-        const float scale = static_cast<float>(dpi) / 96;
+        // HALFTONE already filters the downsample. Interpolate only at the refracted coordinates.
         for (int y = 0; y < h; ++y) {
+            const auto v = lensY[y];
+            const auto* top = source.data() + static_cast<size_t>(v.first) * w;
+            const auto* bottom = source.data() + static_cast<size_t>(v.second) * w;
             for (int x = 0; x < w; ++x) {
-                // Compress the image toward each edge with a smooth, inward lens profile.
-                const float sx = refract(x, w, 18.0f * scale / 3, 7.0f * scale / 3);
-                const float sy = refract(y, h, 16.0f * scale / 3, 5.0f * scale / 3);
-                image[static_cast<size_t>(y) * w + x] = blurred(sx, sy);
+                const auto u = lensX[x];
+                image[static_cast<size_t>(y) * w + x] = saturate(lerpRgb(
+                    lerpRgb(top[u.first], top[u.second], u.weight),
+                    lerpRgb(bottom[u.first], bottom[u.second], u.weight), v.weight));
             }
         }
         return true;
@@ -76,37 +86,46 @@ private:
         return changed;
     }
 
-    static float refract(int point, int extent, float falloff, float shift) {
+    struct Tap { int first, second; unsigned weight; };
+
+    static void buildLens(std::vector<Tap>& taps, int extent, float band, float shift) {
+        taps.resize(extent);
         const float center = (extent - 1) * 0.5f;
-        const float edgeDistance = center - std::abs(point - center);
-        const float edge = std::max(0.0f, 1.0f - edgeDistance / falloff);
-        const float direction = center > 0 ? (center - point) / center : 0;
-        return point + direction * shift * edge * edge;
+        band = std::min(band, center);
+        for (int point = 0; point < extent; ++point) {
+            const float offset = center - point;
+            const float distance = center - std::abs(offset);
+            const float edge = std::clamp(1.0f - distance / band, 0.0f, 1.0f);
+            const float smooth = edge * edge * (3.0f - 2.0f * edge);
+            const float pull = smooth * (std::min(shift, band * 0.4f) - distance * liquid.edgeMagnification);
+            const float position = std::clamp(point + std::copysign(pull, offset), 0.0f, 2 * center);
+            const int first = static_cast<int>(position);
+            taps[point] = {first, std::min(first + 1, extent - 1),
+                           static_cast<unsigned>((position - first) * 256)};
+        }
     }
 
-    unsigned blurred(float x, float y) const {
-        x = std::clamp(x, 0.0f, static_cast<float>(columns - 1));
-        y = std::clamp(y, 0.0f, static_cast<float>(rows - 1));
-        const int centerX = static_cast<int>(x), centerY = static_cast<int>(y);
-        const unsigned fx = std::lround((x - centerX) * 256);
-        const unsigned fy = std::lround((y - centerY) * 256);
-        const unsigned weightsX[]{256 - fx, 512 - fx, 256 + fx, fx};
-        const unsigned weightsY[]{256 - fy, 512 - fy, 256 + fy, fy};
-        std::array<unsigned, 3> colors{};
-        for (int dy = 0; dy < (fy ? 4 : 3); ++dy) {
-            for (int dx = 0; dx < (fx ? 4 : 3); ++dx) {
-                const int col = std::clamp(centerX + dx - 1, 0, columns - 1);
-                const int row = std::clamp(centerY + dy - 1, 0, rows - 1);
-                const auto pixel = source[static_cast<size_t>(row) * columns + col];
-                const unsigned weight = weightsX[dx] * weightsY[dy];
-                for (unsigned c = 0; c < 3; ++c) colors[c] += ((pixel >> (c * 8)) & 255) * weight;
-            }
-        }
-        return 0xFF000000 | ((colors[2] >> 20) << 16) | ((colors[1] >> 20) << 8) | (colors[0] >> 20);
+    static unsigned lerpRgb(unsigned from, unsigned to, unsigned weight) {
+        constexpr unsigned rb = 0x00FF00FF, g = 0x0000FF00;
+        const unsigned remaining = 256 - weight;
+        return ((((from & rb) * remaining + (to & rb) * weight) >> 8) & rb) |
+               ((((from & g) * remaining + (to & g) * weight) >> 8) & g);
+    }
+
+    static unsigned saturate(unsigned rgb) {
+        constexpr int unity = 256;
+        constexpr int saturation = static_cast<int>(liquid.saturation * unity + 0.5f);
+        const int r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
+        const int luma = (54 * r + 183 * g + 19 * b + unity / 2) / unity;
+        const auto channel = [=](int value) {
+            return static_cast<unsigned>(std::clamp((luma * unity + (value - luma) * saturation + unity / 2) / unity, 0, 255));
+        };
+        return 0xFF000000 | (channel(r) << 16) | (channel(g) << 8) | channel(b);
     }
 
     std::unique_ptr<Frame> frame;
     std::vector<unsigned> source;
+    std::vector<Tap> lensX, lensY;
     RECT bounds{};
     unsigned previousDpi{};
 };
@@ -217,6 +236,8 @@ public:
         RECT area{};
         return running && GetWindowRect(window, &area) && backdrop.matches(area);
     }
+
+    bool enabled() const { return running; }
 
     uint64_t version() const { return backdrop.version(); }
 

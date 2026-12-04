@@ -1,6 +1,7 @@
 #pragma once
 
 #include "window_switcher.h"
+#include "ui_motion.h"
 #include <windows.h>
 #include <string>
 #include <memory>
@@ -70,6 +71,8 @@ private:
     HWND owner{};
     HWND previousForeground{};
     bool centering{};
+    bool opening{};
+    ui_motion::Clock::time_point openedAt{};
     UINT changed{};
     Appearance values;
     std::unique_ptr<glass::WindowBackdrop> liveGlass;

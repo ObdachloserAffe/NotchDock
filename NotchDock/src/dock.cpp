@@ -1019,7 +1019,8 @@ struct Dock::State {
         const bool masked = glassShape.size() == count;
         for (size_t i = 0; i < count; ++i) {
             const unsigned outer = masked ? glassShape[i] : 255;
-            frame.pixels[i] = glass::coverage(glass::over(frame.pixels[i], glassPane[i]), outer);
+            frame.pixels[i] = outer ? glass::coverage(glass::over(frame.pixels[i], glassPane[i]), outer)
+                                    : glassPane[i];
         }
         frame.present(window);
     }
@@ -1031,25 +1032,35 @@ struct Dock::State {
             if (x < 0 || x >= width || y < 0 || y >= height) return 0;
             return hasShape ? glassShape[static_cast<size_t>(y) * width + x] : 255;
         };
-        const int edge = std::max(1, pixels(1.0f));
+        const int edge = std::max(1, pixels(hasBackdrop ? glass::liquid.rimWidth : 1.0f));
+        const int shadowRadius = pixels(glass::liquid.shadowRadius);
         glass::Stop stops[5];
-        glass::surfaceStops(appearance.backgroundColor(), stops);
+        glass::surfaceStops(appearance.backgroundColor(), stops, hasBackdrop);
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
                 auto& color = glassPane[static_cast<size_t>(y) * width + x];
                 const auto outer = coverageAt(x, y);
                 if (!outer) {
                     color = 0;
+                    if (hasBackdrop) for (int step = 1; step < shadowRadius; ++step) {
+                        if (coverageAt(x - step, y) || coverageAt(x + step, y) ||
+                            coverageAt(x, y - step) || coverageAt(x, y + step)) {
+                            color = glass::shadow(1.0f - static_cast<float>(step) / shadowRadius);
+                            break;
+                        }
+                    }
                     continue;
                 }
                 auto pane = glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
-                    width * 0.25f, static_cast<float>(height));
+                    width * (hasBackdrop ? glass::liquid.surfaceAngle : glass::fallbackSurfaceAngle),
+                    static_cast<float>(height));
                 if (hasBackdrop) pane = glass::over(pane, liveGlass.sample(x, y, width, height));
                 const auto inner = std::min({outer, coverageAt(x - edge, y), coverageAt(x + edge, y),
                                               coverageAt(x, y - edge), coverageAt(x, y + edge)});
                 if (inner < outer) {
-                    const auto rim = glass::pixel(glass::rimStops, static_cast<float>(x),
-                        static_cast<float>(y), width * 0.48f, static_cast<float>(height));
+                    const auto rim = glass::pixel(glass::edgeStops(hasBackdrop), static_cast<float>(x),
+                        static_cast<float>(y), width * (hasBackdrop ? glass::liquid.rimAngle : glass::fallbackRimAngle),
+                        static_cast<float>(height));
                     pane = glass::over(glass::coverage(rim, (outer - inner) * 255 / outer), pane);
                 }
                 color = pane;

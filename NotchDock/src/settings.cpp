@@ -20,6 +20,10 @@ constexpr int sidebarTop = 53;
 constexpr int sidebarStep = 36;
 constexpr int rowHeight = 70;
 constexpr int firstRow = 49;
+constexpr UINT_PTR openingTimer = 32;
+constexpr UINT openingFrameMs = 16;
+constexpr auto openingDuration = std::chrono::milliseconds(190);
+constexpr double openingScale = 0.96;
 struct Choice { PCWSTR label; int width; };
 struct Group { PCWSTR title, help; const Choice* choices; size_t count; };
 constexpr Choice shape[]{{L"Insel", 57}, {L"Notch", 64}};
@@ -261,6 +265,7 @@ void Settings::centerWindow(UINT dpi) {
 
 void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
     const HWND foreground = GetForegroundWindow();
+    const bool created = !window;
     if (!window) {
         WNDCLASSW definition{};
         definition.hInstance = instance;
@@ -283,6 +288,12 @@ void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
     centerWindow(GetDpiForWindow(window));
     SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     liveGlass->sync(window, (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) != 0);
+    BOOL animations{};
+    if (created && liveGlass->enabled() &&
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && animations) {
+        openedAt = ui_motion::Clock::now();
+        opening = SetTimer(window, openingTimer, openingFrameMs, nullptr) != 0;
+    }
     InvalidateRect(window, nullptr, FALSE);
     UpdateWindow(window);
     SetForegroundWindow(window);
@@ -500,6 +511,10 @@ void Settings::paint() {
     };
     const auto background = values.backgroundColor();
     const auto accent = values.accentColor();
+    const bool hasBackdrop = glassMode && liveGlass->ready(window);
+    const auto controlInk = [&](unsigned fill, COLORREF fallback) {
+        return hasBackdrop ? rgb(glass::contrastInk(fill)) : fallback;
+    };
     const auto fill = CreateSolidBrush(rgb(background));
     FillRect(dc, &client, fill);
     DeleteObject(fill);
@@ -512,27 +527,50 @@ void Settings::paint() {
     const auto body = font(12, FW_NORMAL);
     const auto heading = font(13, FW_SEMIBOLD);
     const auto previousFont = SelectObject(dc, body);
+    constexpr COLORREF white = RGB(245, 245, 245);
+    const COLORREF muted = glassMode ? RGB(225, 225, 225) : RGB(172, 172, 172);
+    glass::Stop stops[5];
+    glass::surfaceStops(background, stops, hasBackdrop);
     const auto text = [&](PCWSTR value, int left, int top, int right, int bottom, COLORREF color,
                           bool bold = false, bool center = false) {
         RECT target{px(left), px(top), px(right), px(bottom)};
         SelectObject(dc, bold ? heading : body);
+        if (hasBackdrop && (color == white || color == muted) && *value) {
+            SIZE textSize{};
+            GetTextExtentPoint32W(dc, value, lstrlenW(value), &textSize);
+            const int last = std::max<int>(target.left, std::min(target.right, target.left + textSize.cx) - 1);
+            const int y = std::clamp<int>((target.top + target.bottom) / 2, 0, client.bottom - 1);
+            const auto inkAt = [&](int x) {
+                const auto tint = glass::pixel(stops, 0, static_cast<float>(y), 0, static_cast<float>(client.bottom));
+                return glass::contrastInk(glass::over(tint, liveGlass->sample(
+                    std::clamp<int>(x, 0, client.right - 1), y, client.right, client.bottom)));
+            };
+            const auto first = inkAt(target.left);
+            if (first == inkAt((target.left + last) / 2) && first == inkAt(last)) {
+                color = rgb(first);
+            } else {
+                // High-contrast content behind a single line can require a local text surface.
+                const RECT label{target.left, target.top, last + 1, target.bottom};
+                const auto fill = CreateSolidBrush(rgb(mixColor(background, 0, 25)));
+                if (fill) { FillRect(dc, &label, fill); DeleteObject(fill); }
+                color = RGB(255, 255, 255);
+            }
+        }
         SetTextColor(dc, color);
         DrawTextW(dc, value, -1, &target, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
                   DT_END_ELLIPSIS | (center ? DT_CENTER : DT_LEFT));
     };
-    constexpr COLORREF white = RGB(245, 245, 245);
-    const COLORREF muted = glassMode ? RGB(225, 225, 225) : RGB(172, 172, 172);
     text(L"NotchDock", 18, 7, 132, 35, white, true);
     text(L"Einstellungen", contentLeft, 7, closeLeft, 35, muted);
     rounded(closeLeft, 8, width - 9, 32, 8, rgb(mixColor(background, accent, 8)));
-    text(L"\u00D7", closeLeft, 8, width - 9, 32, white, false, true);
+    text(L"\u00D7", closeLeft, 8, width - 9, 32, controlInk(mixColor(background, accent, 8), white), false, true);
     rounded(contentLeft - 18, 42, contentLeft - 17, height - 14, 0,
             rgb(mixColor(background, accent, glassMode ? 37 : 15)));
     for (int i = 0; i < ARRAYSIZE(sections); ++i) {
         const int top = sidebarTop + i * sidebarStep;
         if (section == i) rounded(12, top, contentLeft - 26, top + 30, 12, rgb(accent));
         text(sections[i], 22, top, contentLeft - 26, top + 30,
-             section == i ? rgb(background) : muted, section == i);
+             section == i ? controlInk(accent, rgb(background)) : muted, section == i);
     }
     if (section == 0) for (int row = 0; row < ARRAYSIZE(groups); ++row) {
         const auto& group = groups[row];
@@ -547,7 +585,8 @@ void Settings::paint() {
             rounded(left, top + 35, right, top + 59, 17,
                     rgb(active ? accent : mixColor(background, accent, 10)));
             text(group.choices[i].label, left, top + 35, right, top + 59,
-                 active ? rgb(background) : white, false, true);
+                 controlInk(active ? accent : mixColor(background, accent, 10),
+                            active ? rgb(background) : white), false, true);
             left = right + 5;
         }
     }
@@ -559,7 +598,8 @@ void Settings::paint() {
                     rgb(editing == i ? accent : mixColor(background, accent, 12)));
             const auto label = editing == i ? std::wstring(L"K\u00FCrzel dr\u00FCcken \u00B7 Esc bricht ab") : shortcutLabel(i);
             text(label.c_str(), contentLeft, top, contentLeft + 228, top + 26,
-                 editing == i ? rgb(background) : white, false, true);
+                 controlInk(editing == i ? accent : mixColor(background, accent, 12),
+                            editing == i ? rgb(background) : white), false, true);
         }
         text(feedback.c_str(), contentLeft, 194, width - 18, 220, white);
     }
@@ -567,7 +607,9 @@ void Settings::paint() {
         text(L"Desktop-Uhr", contentLeft, 53, width - 18, 77, white, true);
         rounded(contentLeft, 84, contentLeft + 197, 110, 13, rgb(clockEnabled ? accent : mixColor(background, accent, 12)));
         text(clockEnabled ? L"Desktop-Uhr ausblenden" : L"Desktop-Uhr einblenden",
-             contentLeft, 84, contentLeft + 197, 110, clockEnabled ? rgb(background) : white, false, true);
+             contentLeft, 84, contentLeft + 197, 110,
+             controlInk(clockEnabled ? accent : mixColor(background, accent, 12),
+                        clockEnabled ? rgb(background) : white), false, true);
     }
     if (section == systemSection) {
         const auto drawSwitch = [&](int top, bool enabled) {
@@ -578,7 +620,8 @@ void Settings::paint() {
             constexpr int inset = (startupSwitchHeight - knobSize) / 2;
             const int knobLeft = startupSwitchLeft + (enabled ? startupSwitchWidth - inset - knobSize : inset);
             rounded(knobLeft, top + inset, knobLeft + knobSize, top + inset + knobSize,
-                    knobSize, enabled ? rgb(background) : white);
+                    knobSize, controlInk(enabled ? accent : mixColor(background, accent, 28),
+                                         enabled ? rgb(background) : white));
         };
         text(L"Autostart", contentLeft, 50, startupSwitchLeft - 12, 74, white, true);
         text(L"NotchDock automatisch bei der Windows-Anmeldung starten.",
@@ -601,17 +644,19 @@ void Settings::paint() {
             rounded(box.left, box.top, box.right, box.bottom, 17,
                 rgb(active ? accent : mixColor(background, accent, 10)));
             text(switcherLabels[i], box.left, box.top, box.right, box.bottom,
-                active ? rgb(background) : white, false, true);
+                 controlInk(active ? accent : mixColor(background, accent, 10),
+                            active ? rgb(background) : white), false, true);
         }
         text(L"Empfangsordner f\u00FCr Handy-Dateien", contentLeft, 364, width - 18, 386, white, true);
         const auto buttonFill = rgb(mixColor(background, accent, 12));
         rounded(contentLeft, folderButtonTop, contentLeft + 130, folderButtonBottom, 13, buttonFill);
+        const auto buttonInk = controlInk(mixColor(background, accent, 12), white);
         text(L"Ordner ausw\u00E4hlen", contentLeft, folderButtonTop, contentLeft + 130,
-             folderButtonBottom, white, false, true);
+             folderButtonBottom, buttonInk, false, true);
         if (!uploadFolder.empty()) {
             rounded(folderResetLeft, folderButtonTop, folderResetLeft + 98, folderButtonBottom, 13, buttonFill);
             text(L"Standard", folderResetLeft, folderButtonTop, folderResetLeft + 98,
-                 folderButtonBottom, white, false, true);
+                 folderButtonBottom, buttonInk, false, true);
         }
         text(uploadFolder.empty() ? L"Downloads\\NotchDock" : uploadFolder.c_str(),
              contentLeft, 414, width - 18, 433, muted);
@@ -621,27 +666,31 @@ void Settings::paint() {
     if (body) DeleteObject(body);
     if (frame.pixels && glassMode) {
         const float corner = px(20) / 2.0f;
-        const float border = static_cast<float>(std::max(1, px(1)));
+        const float border = static_cast<float>(std::max(1, px(1))) *
+            (hasBackdrop ? glass::liquid.rimWidth : 1.0f);
+        const float shadowRadius = static_cast<float>(std::max(1, px(static_cast<int>(glass::liquid.shadowRadius))));
         GdiFlush();
-        glass::Stop stops[5];
-        glass::surfaceStops(background, stops);
-        const bool hasBackdrop = liveGlass->ready(window);
         for (int y = 0; y < client.bottom; ++y) {
             for (int x = 0; x < client.right; ++x) {
                 auto& pixel = frame.pixels[y * client.right + x];
                 const unsigned color = pixel & 0xFFFFFF;
                 const unsigned outer = glass::roundedCoverage(x, y, client.right, client.bottom, corner);
-                if (!outer) { pixel = 0; continue; }
+                if (!outer) {
+                    pixel = hasBackdrop ? glass::roundedShadow(x, y, client.right, client.bottom, corner, shadowRadius) : 0;
+                    continue;
+                }
                 if (color == background) {
                     pixel = glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
-                        client.right * 0.25f, static_cast<float>(client.bottom));
+                        client.right * (hasBackdrop ? glass::liquid.surfaceAngle : glass::fallbackSurfaceAngle),
+                        static_cast<float>(client.bottom));
                     if (hasBackdrop)
                         pixel = glass::over(pixel, liveGlass->sample(x, y, client.right, client.bottom));
                     const unsigned inner = glass::roundedCoverage(x, y, client.right, client.bottom,
                                                                  std::max(0.0f, corner - border), border);
                     if (inner < outer) {
-                        const auto rim = glass::pixel(glass::rimStops, static_cast<float>(x),
-                            static_cast<float>(y), client.right * 0.48f, static_cast<float>(client.bottom));
+                        const auto rim = glass::pixel(glass::edgeStops(hasBackdrop), static_cast<float>(x),
+                            static_cast<float>(y), client.right * (hasBackdrop ? glass::liquid.rimAngle :
+                                glass::fallbackRimAngle), static_cast<float>(client.bottom));
                         pixel = glass::over(glass::coverage(rim, (outer - inner) * 255 / outer), pixel);
                     }
                 } else {
@@ -650,12 +699,29 @@ void Settings::paint() {
                 pixel = glass::coverage(pixel, outer);
             }
         }
-        presented = frame.present(window);
+        if (opening) {
+            const double t = std::clamp(std::chrono::duration<double>(ui_motion::Clock::now() - openedAt).count() /
+                std::chrono::duration<double>(openingDuration).count(), 0.0, 1.0);
+            const double scale = std::lerp(openingScale, 1.0, ui_motion::openingSpring(t));
+            glass::Frame scaled(client.right, client.bottom);
+            if (scaled.pixels) {
+                std::fill_n(scaled.pixels, static_cast<size_t>(client.right) * client.bottom, 0u);
+                const int w = std::max(1, static_cast<int>(std::lround(client.right * scale)));
+                const int h = std::max(1, static_cast<int>(std::lround(client.bottom * scale)));
+                const int left = (client.right - w) / 2, top = (client.bottom - h) / 2;
+                SetStretchBltMode(scaled.dc, COLORONCOLOR);
+                if (StretchBlt(scaled.dc, left, top, w, h, frame.dc, 0, 0, client.right, client.bottom, SRCCOPY))
+                    presented = scaled.present(window, static_cast<BYTE>(std::lround(255 * t)));
+            }
+        }
+        if (!presented) presented = frame.present(window);
     } else if (frame.pixels) {
         BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
     }
     EndPaint(window, &paint);
     if (!presented) {
+        opening = false;
+        KillTimer(window, openingTimer);
         liveGlass->sync(window, false);
         setPerPixelSurface(window, false);
         shapeWindow();
@@ -679,6 +745,14 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_TIMER:
         if (wp == glass::WindowBackdrop::timer) { liveGlass->tick(window); return 0; }
+        if (wp == openingTimer) {
+            if (ui_motion::Clock::now() - openedAt >= openingDuration) {
+                opening = false;
+                KillTimer(window, openingTimer);
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        }
         break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
@@ -726,6 +800,8 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
             centerWindow(GetDpiForWindow(window));
         break;
     case WM_NCDESTROY:
+        opening = false;
+        KillTimer(window, openingTimer);
         liveGlass->sync(window, false);
         return DefWindowProcW(std::exchange(window, nullptr), message, wp, lp);
     default: break;

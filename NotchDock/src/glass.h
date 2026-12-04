@@ -10,7 +10,35 @@ namespace glass {
 
 struct Stop { float position; unsigned color; float opacity; };
 
-inline void surfaceStops(unsigned color, Stop (&stops)[5]) {
+struct LiquidGlassStyle {
+    int captureDivisor;
+    float saturation;
+    float lensWidthX, lensWidthY, lensShiftX, lensShiftY, edgeMagnification;
+    float surfaceAngle, rimAngle, rimWidth, shadowRadius, shadowOpacity;
+    unsigned topLight, bottomShade;
+    float topOpacity, bottomOpacity;
+    Stop rim[5];
+};
+inline constexpr LiquidGlassStyle liquid{
+    3, 1.4f, 27.0f, 23.0f, 9.0f, 7.0f, 0.10f,
+    0.0f, 0.48f, 1.5f, 4.0f, 0.20f,
+    6, 22, 0.58f, 0.66f,
+    {{0.00f, 0xFFFFFF, 0.94f}, {0.24f, 0xFFFFFF, 0.44f}, {0.55f, 0xFFFFFF, 0.12f},
+     {0.78f, 0x17171D, 0.22f}, {1.00f, 0x08080D, 0.38f}}
+};
+inline constexpr float fallbackSurfaceAngle = 0.25f, fallbackRimAngle = 0.48f;
+
+inline void surfaceStops(unsigned color, Stop (&stops)[5], bool live = false) {
+    if (live) {
+        const auto top = mixColor(color, 0xFFFFFF, liquid.topLight);
+        const auto bottom = mixColor(color, 0, liquid.bottomShade);
+        for (unsigned i = 0; i < 5; ++i) {
+            const float t = i / 4.0f;
+            stops[i] = {t, mixColor(top, bottom, i * 25),
+                        std::lerp(liquid.topOpacity, liquid.bottomOpacity, t)};
+        }
+        return;
+    }
     stops[0] = {0.00f, mixColor(color, 0xFFFFFF, 40), 0.45f};
     stops[1] = {0.18f, mixColor(color, 0xFFFFFF, 25), 0.38f};
     stops[2] = {0.58f, mixColor(color, 0xFFFFFF, 12), 0.44f};
@@ -22,6 +50,23 @@ inline constexpr Stop rimStops[]{
     {0.00f, 0xFFFFFF, 0.80f}, {0.28f, 0xFFFFFF, 0.30f}, {0.58f, 0xD6EEFF, 0.18f},
     {0.83f, 0xF7D9B7, 0.56f}, {1.00f, 0xFFFFFF, 0.73f}
 };
+
+inline const Stop (&edgeStops(bool live))[5] { return live ? liquid.rim : rimStops; }
+
+inline unsigned shadow(float fraction) {
+    const auto fade = std::clamp(fraction, 0.0f, 1.0f);
+    return static_cast<unsigned>(liquid.shadowOpacity * fade * fade * 255) << 24;
+}
+
+inline unsigned contrastInk(unsigned fill) {
+    const auto linear = [](unsigned channel) {
+        const double s = channel / 255.0;
+        return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+    };
+    const double luminance = 0.2126 * linear((fill >> 16) & 255) +
+        0.7152 * linear((fill >> 8) & 255) + 0.0722 * linear(fill & 255);
+    return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? 0 : 0xFFFFFF;
+}
 
 inline unsigned pixel(const Stop (&stops)[5], float x, float y, float dx, float dy) {
     const float position = std::clamp((x * dx + y * dy) / (dx * dx + dy * dy), 0.0f, 1.0f);
@@ -68,6 +113,13 @@ inline unsigned roundedCoverage(int x, int y, int width, int height, float radiu
     return static_cast<unsigned>(std::lround(std::clamp(radius + 0.5f - distance, 0.0f, 1.0f) * 255));
 }
 
+inline unsigned roundedShadow(int x, int y, int width, int height, float corner, float spread) {
+    const float px = x + 0.5f, py = y + 0.5f;
+    const float dx = std::max({0.0f, corner - px, px - (width - corner)});
+    const float dy = std::max({0.0f, corner - py, py - (height - corner)});
+    return shadow(1.0f - (std::hypot(dx, dy) - corner) / spread);
+}
+
 class Frame {
 public:
     Frame(int width, int height) : size{width, height} {
@@ -89,9 +141,9 @@ public:
     }
     Frame(const Frame&) = delete;
     Frame& operator=(const Frame&) = delete;
-    bool present(HWND window) {
+    bool present(HWND window, BYTE opacity = 255) {
         POINT origin{};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
         return UpdateLayeredWindow(window, nullptr, nullptr, &size, dc, &origin, 0, &blend, ULW_ALPHA) != FALSE;
     }
     HDC dc{};

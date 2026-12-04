@@ -8,6 +8,13 @@ namespace ui_motion {
 
 using Clock = std::chrono::steady_clock;
 
+inline double openingSpring(double t) {
+    const double remaining = std::clamp(t, 0.0, 1.0) - 1.0;
+    constexpr double overshoot = 1.25;
+    return 1.0 + (1.0 + overshoot) * remaining * remaining * remaining +
+        overshoot * remaining * remaining;
+}
+
 class Tween {
 public:
     explicit Tween(double initial = 0) : from(initial), to(initial) {}

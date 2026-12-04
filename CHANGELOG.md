@@ -6,6 +6,8 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ### Changed
 
+- Live-Glas für Notch, Taskleiste und Einstellungen mit klarerem Hintergrund, stärkerer Randlinse und gerichtetem Lichtsaum überarbeitet.
+
 - Das Einstellungsfenster bleibt mittig auf dem Hauptmonitor. Der Glas-Hintergrund aktualisiert sich dort weiterhin live.
 
 ### Removed
