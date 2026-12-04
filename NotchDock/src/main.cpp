@@ -154,6 +154,8 @@ constexpr D2D1_RECT_F clipboardCard(size_t slot) {
 constexpr auto clearShelf = D2D1_RECT_F{405, 41, 430, 65};
 constexpr auto sendPhone = D2D1_RECT_F{203, 41, 331, 65};
 constexpr auto finishPhone = D2D1_RECT_F{454, 284, 629, 309};
+constexpr auto approvePhone = D2D1_RECT_F{454, 247, 536, 276};
+constexpr auto declinePhone = D2D1_RECT_F{542, 247, 629, 276};
 constexpr auto closePhone = D2D1_RECT_F{608, 8, 632, 30};
 constexpr auto lyricsButton = D2D1_RECT_F{367, 7, 432, 32};
 constexpr auto closeLyrics = D2D1_RECT_F{652, 10, 676, 33};
@@ -1268,16 +1270,27 @@ private:
                 }
             }
             target->SetAntialiasMode(previous);
-            text(share.status(), detailFormat.Get(), {454, 190, 630, 221}, palette::foreground);
-            text(L"Lokales Netz \u00B7 HTTP ohne Verschl\u00FCsselung", detailFormat.Get(),
-                 {454, 222, 630, 250}, palette::secondary);
-            text(L"Zielordner siehe System\nOrdner ggf. synchronisiert", detailFormat.Get(),
-                 {454, 251, 630, 282}, palette::secondary);
+            const auto approval = share.approval();
+            if (approval != PhoneShare::Approval::None) {
+                const bool remember = approval == PhoneShare::Approval::Remember;
+                text(remember ? L"Gekoppeltes Ger\u00E4t merken?" : L"Bekanntes Ger\u00E4t zulassen?",
+                     detailFormat.Get(), {454, 190, 630, 220}, palette::foreground);
+                text(L"Nur im eigenen WLAN best\u00E4tigen.", detailFormat.Get(),
+                     {454, 218, 630, 245}, palette::secondary);
+                label(approvePhone, remember ? L"Merken" : L"Zulassen", true);
+                label(declinePhone, remember ? L"Nicht merken" : L"Ablehnen", true);
+            } else {
+                text(share.status(), detailFormat.Get(), {454, 190, 630, 221}, palette::foreground);
+                text(L"Lokales Netz \u00B7 HTTP ohne Verschl\u00FCsselung", detailFormat.Get(),
+                     {454, 222, 630, 250}, palette::secondary);
+                text(L"Zielordner siehe System\nOrdner ggf. synchronisiert", detailFormat.Get(),
+                     {454, 251, 630, 282}, palette::secondary);
+            }
         } else {
             text(share.error().empty() ? L"Die Freigabe ist beendet." : std::wstring_view(share.error()),
                  detailFormat.Get(), {454, 71, 630, 133}, palette::secondary);
         }
-        label(finishPhone, share.active() ? L"Fertig" : L"Zur\u00FCck", true, true);
+        label(finishPhone, share.knownConnected() ? L"Trennen" : share.active() ? L"Fertig" : L"Zur\u00FCck", true, true);
     }
 
     void drawLyrics(const Lyrics& lyrics, const Media& media, std::optional<double> scrub) {
@@ -2507,6 +2520,8 @@ private:
         } else if (shelfOpen) {
             if (phonePanel) {
                 if (clicked(finishPhone) || clicked(closePhone)) endPhoneShare();
+                else if (clicked(approvePhone)) phoneShare.decide(true);
+                else if (clicked(declinePhone)) phoneShare.decide(false);
                 redraw();
                 return true;
             }
@@ -3048,6 +3063,7 @@ private:
         case PhoneShare::receivedMessage: {
             const auto previousCount = shelf.entries().size();
             phoneShare.addReceived(shelf);
+            settings.refreshPhoneDevices();
             if (shelfOpen) {
                 if (shelf.entries().size() != previousCount && shelf.entries().size() > shelfSlots)
                     firstFile = shelf.entries().size() - shelfSlots;

@@ -19,6 +19,7 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ### Added
 
+- Der Handy-Transfer kann Geräte nach Zustimmung im Browser und am PC merken. Weitere Sitzungen verwenden einen neuen QR-Code und rotieren das Geräte-Token. Die Geräte lassen sich in den Einstellungen verwalten.
 - Die Wochentage der Desktop-Uhr verwenden eine kräftigere geometrische Strichschrift mit flachen Enden und sichtbaren Stencil-Lücken.
 - Die Desktop-Uhr zeigt Wochentag und Monat immer auf Englisch. Die eigene geometrische Strichschrift verwendet Linien, Kreisbögen und abgestimmte Buchstabenabstände.
 - Die Desktop-Uhr bietet bei fehlender Anurati-Schrift Links zur Website des Autors und zu den Windows-Schriftarten. Schriftänderungen aktualisieren Status und Uhr ohne Neustart, sobald Windows sie meldet.

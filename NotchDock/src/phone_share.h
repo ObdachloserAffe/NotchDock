@@ -21,6 +21,10 @@ public:
     const Qr& code() const { return qr; }
     const std::wstring& error() const { return failure; }
     std::wstring status() const;
+    enum class Approval { None, Remember, Connect };
+    Approval approval() const;
+    void decide(bool allow);
+    bool knownConnected() const;
 
 private:
     struct State;

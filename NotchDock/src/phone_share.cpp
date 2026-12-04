@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 
 #include "phone_share.h"
+#include "phone_devices.h"
 #include "diagnostics.h"
 #include "transfer_filenames.h"
 #include "transfer_request.h"
@@ -105,7 +106,6 @@ std::wstring receiveDirectory(const std::wstring& custom) {
 constexpr uint64_t uploadLimit = 256ull * 1024 * 1024;
 constexpr uint64_t sessionLimit = 1024ull * 1024 * 1024;
 constexpr size_t sessionFileLimit = 100;
-constexpr unsigned maxPairAttempts = 5;
 using Clock = std::chrono::steady_clock;
 
 std::string pairingCode() {
@@ -130,6 +130,26 @@ std::string token() {
     }
     return result;
 }
+
+bool bindSession(SOCKET listener, sockaddr_in& endpoint) {
+    constexpr uint32_t first = 49152, count = 16384;
+    const uint32_t stored = phone_devices::port();
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        uint32_t port = stored;
+        if (attempt || port < first || port >= first + count) {
+            uint16_t random{};
+            if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&random), sizeof(random),
+                                BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return false;
+            port = first + random % count;
+        }
+        endpoint.sin_port = htons(static_cast<uint16_t>(port));
+        if (bind(listener, reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) == 0)
+            return port == stored || phone_devices::savePort(port);
+        const auto error = WSAGetLastError();
+        if (error != WSAEADDRINUSE && error != WSAEACCES) return false;
+    }
+    return false;
+}
 }
 
 struct PhoneShare::State {
@@ -143,12 +163,16 @@ struct PhoneShare::State {
     SOCKET listener{INVALID_SOCKET};
     HANDLE ready{};
     HANDLE closing{};
+    HANDLE decision{};
     Address address;
     std::string path, authority, pin, browserToken;
     std::wstring shownPin;
     Clock::time_point expires{};
     uint32_t pairedAddress{};
-    unsigned pairAttempts{};
+    phone_devices::Attempts attempts;
+    std::atomic_int prompt{};
+    std::atomic_int connectedKind{-1};
+    std::optional<phone_devices::Bytes> connectedDevice;
     std::atomic_bool paired{};
     std::atomic_bool pairingLocked{};
     std::atomic_bool markingFailed{};
@@ -178,6 +202,7 @@ struct PhoneShare::State {
         if (listener != INVALID_SOCKET) closesocket(listener);
         if (ready) WSACloseEvent(ready);
         if (closing) CloseHandle(closing);
+        if (decision) CloseHandle(decision);
         if (winsock) WSACleanup();
     }
 
@@ -332,6 +357,31 @@ struct PhoneShare::State {
         reply("201 Created");
     }
 
+    bool confirm(PhoneShare::Approval action, std::stop_token stop) {
+        ResetEvent(decision);
+        prompt = static_cast<int>(action);
+        constexpr int accepted = 3;
+        const HANDLE events[]{closing, decision};
+        const auto limit = std::min(expires, Clock::now() + std::chrono::seconds(25));
+        if (PostMessageW(owner, PhoneShare::receivedMessage, 0, 0)) {
+            const auto time = std::chrono::ceil<std::chrono::milliseconds>(limit - Clock::now()).count();
+            if (time > 0) WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, static_cast<DWORD>(time));
+        }
+        const bool allow = prompt.exchange(0) == accepted && !stop.stop_requested() && Clock::now() < limit;
+        PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+        return allow;
+    }
+
+    void authorize(SOCKET socket, uint32_t peer, std::stop_token stop, const std::string& device = {}) {
+        if (stop.stop_requested() || Clock::now() >= expires) return;
+        pairedAddress = peer;
+        paired = true;
+        PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+        sendAll(socket, headers(device.empty() ? "204 No Content" : "200 OK", "text/plain", device.size()) +
+            "Set-Cookie: nd_session=" + browserToken + "; Path=" + path +
+            "; HttpOnly; SameSite=Strict; Max-Age=300\r\n\r\n" + device, stop);
+    }
+
     void request(SOCKET socket, uint32_t peer, std::stop_token stop) {
         constexpr DWORD timeout = 1200;
         setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
@@ -355,33 +405,64 @@ struct PhoneShare::State {
         const bool post = request->post;
         auto cookie = request->cookie;
         if (Clock::now() >= expires) return;
-        if (url != path && !url.starts_with(path + "/"))
+        if (url.size() < path.size() || !transfer_request::secretMatches(url.substr(0, path.size()), path) ||
+            (url.size() > path.size() && url[path.size()] != '/'))
             return reply(socket, "404 Not Found", "Freigabe nicht gefunden.", stop);
         if (request->host != authority || (post && request->origin != "http://" + authority))
             return reply(socket, "403 Forbidden", "Anfrage stammt nicht von dieser Freigabeseite.", stop);
 
-        if (post && url == path + "/pair") {
+        const auto route = url.substr(path.size());
+        if (post && (route == "/pair" || route == "/device")) {
             if (request->contentLength.value_or(0) != 0)
                 return reply(socket, "400 Bad Request", "Ungueltige HTTP-Anfrage.", stop);
             if (paired) return reply(socket, "409 Conflict", "Freigabe ist bereits gekoppelt.", stop);
-            if (pairAttempts >= maxPairAttempts)
+            if (attempts.locked())
                 return reply(socket, "429 Too Many Requests", "Kopplung gesperrt. Am PC eine neue Freigabe starten.", stop);
-            ++pairAttempts;
-            if (!transfer_request::pinMatches(request->pin, pin)) {
-                pairingLocked = pairAttempts == maxPairAttempts;
-                if (pairingLocked) {
+            const auto invalid = [&](bool device) {
+                attempts.fail();
+                if (attempts.locked()) {
+                    pairingLocked = true;
                     PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
                     return reply(socket, "429 Too Many Requests", "Kopplung gesperrt. Am PC eine neue Freigabe starten.", stop);
                 }
-                return reply(socket, "403 Forbidden", "Kopplungscode stimmt nicht.", stop);
+                reply(socket, device ? "401 Unauthorized" : "403 Forbidden",
+                      device ? "Ger\xC3\xA4t nicht bekannt. Bitte mit Code koppeln." : "Kopplungscode stimmt nicht.", stop);
+            };
+            const auto prefs = phone_devices::preferences();
+            if (route == "/device") {
+                if (!prefs.remember)
+                    return reply(socket, "403 Forbidden", "Gemerkte Ger\xC3\xA4te sind am PC deaktiviert.", stop);
+                const auto hash = phone_devices::tokenHash(request->device);
+                const auto kind = hash ? phone_devices::known(*hash) : std::nullopt;
+                if (!kind) return invalid(true);
+                const bool confirmed = !prefs.automatic && confirm(PhoneShare::Approval::Connect, stop);
+                if (!prefs.automatic && !confirmed)
+                    return reply(socket, "403 Forbidden", "Am PC nicht zugelassen. Bitte mit Code koppeln.", stop);
+                if (stop.stop_requested() || Clock::now() >= expires) return;
+                const auto next = phone_devices::randomToken();
+                const auto nextHash = phone_devices::tokenHash(next);
+                if (!nextHash) return reply(socket, "503 Service Unavailable", "Bitte mit Code koppeln.", stop);
+                const auto result = phone_devices::rotateKnown(*hash, *nextHash, confirmed);
+                if (result == phone_devices::Result::Unknown) return invalid(true);
+                if (result != phone_devices::Result::Success)
+                    return reply(socket, "503 Service Unavailable", "Bitte mit Code koppeln.", stop);
+                connectedDevice = *nextHash;
+                connectedKind = static_cast<int>(*kind);
+                return authorize(socket, peer, stop, next);
             }
-            pairedAddress = peer;
-            paired = true;
-            PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
-            sendAll(socket, headers("204 No Content", "text/plain", 0) +
-                "Set-Cookie: nd_session=" + browserToken + "; Path=" + path +
-                "; HttpOnly; SameSite=Strict; Max-Age=300\r\n\r\n", stop);
-            return;
+            if (!transfer_request::pinMatches(request->pin, pin)) return invalid(false);
+            const bool optedIn = request->remember == "1";
+            if (prefs.remember && optedIn) {
+                const bool approved = confirm(PhoneShare::Approval::Remember, stop);
+                if (phone_devices::canRemember(prefs.remember, optedIn, approved)) {
+                    const auto next = phone_devices::randomToken();
+                    const auto hash = phone_devices::tokenHash(next);
+                    if (hash && !stop.stop_requested() && Clock::now() < expires &&
+                        phone_devices::remember(*hash, phone_devices::classify(request->agent)))
+                        return authorize(socket, peer, stop, next);
+                }
+            }
+            return authorize(socket, peer, stop);
         }
 
         bool authorized = false;
@@ -391,11 +472,13 @@ struct PhoneShare::State {
                 const auto separator = cookie.find(';');
                 auto item = cookie.substr(0, separator);
                 while (!item.empty() && item.front() == ' ') item.remove_prefix(1);
-                if (item == expected) { authorized = true; break; }
+                authorized |= transfer_request::secretMatches(item, expected);
                 if (separator == std::string_view::npos) break;
                 cookie.remove_prefix(separator + 1);
             }
         }
+        if (authorized && connectedDevice && !phone_devices::known(*connectedDevice))
+            return reply(socket, "403 Forbidden", "Ger\xC3\xA4t nicht mehr zugelassen. Am PC eine neue Freigabe starten.", stop);
         if (post) {
             if (!authorized) return reply(socket, "403 Forbidden", "Zuerst den Browser koppeln.", stop);
             if (url == path + "/upload")
@@ -405,6 +488,7 @@ struct PhoneShare::State {
         }
         if (url == path || url == path + "/") {
             const auto nonce = token();
+            if (nonce.empty()) return reply(socket, "503 Service Unavailable", "Freigabe nicht verfuegbar.", stop);
             std::string body = "<!doctype html><html lang=de><meta charset=utf-8>"
                 "<meta name=viewport content=\"width=device-width, initial-scale=1\">"
                 "<title>NotchDock</title><style>body{background:#111;color:#fff;"
@@ -413,18 +497,33 @@ struct PhoneShare::State {
                 "<h1>Handy-Transfer</h1><p>Nur im vertrauenswuerdigen lokalen Netz verwenden. "
                 "Die Verbindung ist unverschluesselt (HTTP).</p>";
             if (!authorized) {
+                const bool remembering = phone_devices::preferences().remember;
                 body += "<h2>Browser koppeln</h2><p>Gib den sechsstelligen Code aus NotchDock ein.</p>"
                     "<form><input aria-label=Kopplungscode inputmode=numeric autocomplete=off "
-                    "pattern='[0-9]{6}' maxlength=6 required> <button>Koppeln</button></form>"
+                    "pattern='[0-9]{6}' maxlength=6 required> <button>Koppeln</button>";
+                if (remembering)
+                    body += "<p><label><input type=checkbox id=remember> Dieses Ger&auml;t merken</label></p>";
+                body += "</form>"
                     "<p role=status aria-live=polite></p>"
                     "<script nonce=\"" + nonce + "\">"
                     "const form=document.querySelector('form'),button=form.querySelector('button'),"
-                    "status=document.querySelector('[role=status]');"
-                    "form.onsubmit=async e=>{e.preventDefault();button.disabled=true;try{"
-                    "const res=await fetch('" + path + "/pair',{method:'POST',"
-                    "headers:{'X-NotchDock-Code':form.querySelector('input').value}});"
-                    "if(res.ok)location.reload();else status.textContent=await res.text();"
-                    "}catch{status.textContent='PC nicht erreichbar.';}finally{button.disabled=false;}};</script>";
+                    "status=document.querySelector('[role=status]'),opt=document.querySelector('#remember'),"
+                    "key='notchdock-device-v1';"
+                    "async function pair(route,headers){button.disabled=true;try{"
+                    "const res=await fetch('" + path + "/'+route,{method:'POST',headers,cache:'no-store',redirect:'error'});"
+                    "if(res.ok){if(res.status===200){const value=await res.text();"
+                    "if(/^[0-9a-f]{64}$/.test(value)){try{localStorage.setItem(key,value);}catch{}}}"
+                    "location.reload();return;}"
+                    "if(route==='device'&&res.status===401){try{localStorage.removeItem(key);}catch{}}"
+                    "status.textContent=await res.text();"
+                    "}catch{status.textContent='PC nicht erreichbar.';}finally{button.disabled=false;}}"
+                    "form.onsubmit=e=>{e.preventDefault();if(button.disabled)return;"
+                    "const headers={'X-NotchDock-Code':form.querySelector('input').value};"
+                    "if(opt?.checked)headers['X-NotchDock-Remember']='1';"
+                    "status.textContent=opt?.checked?'Bitte am PC best\\u00e4tigen.':'';pair('pair',headers);};"
+                    "if(opt){let value;try{value=localStorage.getItem(key);}catch{}"
+                    "if(value&&/^[0-9a-f]{64}$/.test(value)){status.textContent='Bekanntes Ger\\u00e4t wird gepr\\u00fcft.';"
+                    "pair('device',{'X-NotchDock-Device':value});}}</script>";
             } else {
                 body += "<h2>An PC senden</h2>";
                 if (receiveFolder.empty()) body += "<p>Der Empfangsordner am PC ist nicht verfuegbar.</p>";
@@ -532,15 +631,33 @@ void PhoneShare::addReceived(FileShelf& shelf) {
 std::wstring PhoneShare::status() const {
     if (!state) return {};
     if (state->markingFailed) return L"Datei ohne Herkunftsschutz verworfen.";
+    if (state->paired && knownConnected())
+        return std::wstring(L"Bekanntes Ger\u00E4t verbunden: ") +
+            phone_devices::name(static_cast<phone_devices::Kind>(state->connectedKind.load()));
     if (state->paired) return L"Handy gekoppelt";
     if (state->pairingLocked) return L"Kopplung gesperrt. Neu starten.";
     return L"Kopplungscode " + state->shownPin;
 }
 
+PhoneShare::Approval PhoneShare::approval() const {
+    if (!state) return Approval::None;
+    const auto value = state->prompt.load();
+    return value == 1 || value == 2 ? static_cast<Approval>(value) : Approval::None;
+}
+
+void PhoneShare::decide(bool allow) {
+    int current = static_cast<int>(approval());
+    if (current && state->prompt.compare_exchange_strong(current, allow ? 3 : 4)) SetEvent(state->decision);
+}
+
+bool PhoneShare::knownConnected() const {
+    return state && state->paired && state->connectedKind >= 0;
+}
+
 bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder) {
     stop();
     failure.clear();
-    if (stopping.size() >= 2) {
+    if (std::ranges::any_of(stopping, [](const auto& session) { return !session->finished.load(); })) {
         failure = L"Vorherige Freigaben werden noch beendet.";
         return false;
     }
@@ -555,17 +672,15 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
     }
     failure = L"Lokale Freigabe konnte nicht gestartet werden.";
     auto& endpoint = pending->address.endpoint;
-    endpoint.sin_port = 0;
     pending->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     pending->ready = WSACreateEvent();
     pending->closing = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (pending->listener == INVALID_SOCKET || !pending->ready || !pending->closing) return false;
+    pending->decision = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (pending->listener == INVALID_SOCKET || !pending->ready || !pending->closing || !pending->decision) return false;
     const BOOL exclusive = TRUE;
-    int length = sizeof(endpoint);
     if (setsockopt(pending->listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                    reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0 ||
-        bind(pending->listener, reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) != 0 ||
-        getsockname(pending->listener, reinterpret_cast<sockaddr*>(&endpoint), &length) != 0 ||
+        !bindSession(pending->listener, endpoint) ||
         WSAEventSelect(pending->listener, pending->ready, FD_ACCEPT) != 0 ||
         listen(pending->listener, SOMAXCONN) != 0) return false;
     char host[INET_ADDRSTRLEN]{};

@@ -12,7 +12,7 @@ inline constexpr size_t pinLength = 6;
 
 struct Request {
     bool post{};
-    std::string_view target, host, origin, cookie, pin, filename, body;
+    std::string_view target, host, origin, cookie, pin, filename, device, remember, agent, body;
     std::optional<uint64_t> contentLength;
 };
 
@@ -24,14 +24,18 @@ inline bool asciiEqual(std::string_view left, std::string_view right) {
     return true;
 }
 
-inline bool pinMatches(std::string_view supplied, std::string_view expected) {
-    if (supplied.size() != pinLength || expected.size() != pinLength) return false;
-    // Length is public. Read all six digits even when the first digit differs.
+inline bool secretMatches(std::string_view supplied, std::string_view expected) {
+    if (supplied.size() != expected.size()) return false;
+    // Length is public. Read every byte even when the first byte differs.
     volatile unsigned difference = 0;
-    for (size_t i = 0; i < pinLength; ++i)
+    for (size_t i = 0; i < expected.size(); ++i)
         difference = difference | (static_cast<unsigned char>(supplied[i]) ^
                                    static_cast<unsigned char>(expected[i]));
     return difference == 0;
+}
+
+inline bool pinMatches(std::string_view supplied, std::string_view expected) {
+    return expected.size() == pinLength && secretMatches(supplied, expected);
 }
 
 inline std::optional<Request> parse(std::string_view bytes) {
@@ -81,9 +85,14 @@ inline std::optional<Request> parse(std::string_view bytes) {
                        asciiEqual(name, "origin") ? &request.origin :
                        asciiEqual(name, "cookie") ? &request.cookie :
                        asciiEqual(name, "x-notchdock-code") ? &request.pin :
+                       asciiEqual(name, "x-notchdock-device") ? &request.device :
+                       asciiEqual(name, "x-notchdock-remember") ? &request.remember :
+                       asciiEqual(name, "user-agent") ? &request.agent :
                        asciiEqual(name, "x-notchdock-filename") ? &request.filename : nullptr;
         if (output) {
-            if (value.empty()) return std::nullopt;
+            if ((value.empty() && output != &request.agent) ||
+                (output == &request.device && value.size() > 64) ||
+                (output == &request.remember && value != "1")) return std::nullopt;
             *output = value;
         }
         if (asciiEqual(name, "content-length")) {

@@ -4,6 +4,7 @@
 #include "clipboard_budget.h"
 #include "clock_glyphs.h"
 #include "lyrics.h"
+#include "phone_devices.h"
 #include "phone_share.h"
 #include "transfer_filenames.h"
 #include "transfer_request.h"
@@ -12,6 +13,81 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+
+TEST_CASE("Phone device tokens use 256 random bits and SHA-256") {
+    using namespace phone_devices;
+    const auto first = randomToken(), second = randomToken();
+    REQUIRE(first.size() == 64);
+    REQUIRE(second.size() == 64);
+    CHECK(first != second);
+    const auto hash = tokenHash(first), other = tokenHash(second);
+    REQUIRE(hash);
+    REQUIRE(other);
+    CHECK(equal(*hash, *tokenHash(first)));
+    CHECK_FALSE(equal(*hash, *other));
+    CHECK_FALSE(tokenHash("too short"));
+    CHECK_FALSE(tokenHash(std::string(64, 'g')));
+}
+
+TEST_CASE("Known devices rotate, can be forgotten, expire and have a fixed budget") {
+    using namespace phone_devices;
+    std::vector<Device> entries;
+    constexpr uint64_t time = 2 * lifetime;
+    for (unsigned i = 0; i <= maxDevices; ++i) {
+        Device entry{time + i, time + i};
+        entry.id[0] = entry.hash[0] = static_cast<unsigned char>(i);
+        add(entries, entry);
+    }
+    REQUIRE(entries.size() == maxDevices);
+    CHECK(entries.front().created == time + 1);
+    const auto id = entries.front().id, old = entries.front().hash;
+    Bytes next{};
+    next.back() = 0xFF;
+    CHECK(rotate(entries, old, next, time + 20));
+    CHECK_FALSE(rotate(entries, old, next, time + 20));
+    CHECK_FALSE(find(entries, old));
+    REQUIRE(find(entries, next));
+    CHECK(entries[*find(entries, next)].used == time + 20);
+    CHECK(remove(entries, id));
+    CHECK_FALSE(find(entries, next));
+    purge(entries, time + lifetime + 2);
+    CHECK(entries.size() == maxDevices - 2);
+    CHECK(remove(entries, std::nullopt));
+    CHECK(entries.empty());
+}
+
+TEST_CASE("Remembering requires both approvals and authentication failures share one limit") {
+    using namespace phone_devices;
+    for (bool enabled : {false, true})
+        for (bool optedIn : {false, true})
+            for (bool approved : {false, true})
+                CHECK(canRemember(enabled, optedIn, approved) == (enabled && optedIn && approved));
+    Attempts attempts;
+    for (unsigned i = 0; i < maxAttempts; ++i) {
+        CHECK_FALSE(attempts.locked());
+        attempts.fail();
+    }
+    CHECK(attempts.locked());
+    attempts.fail();
+    CHECK(attempts.failures == maxAttempts);
+}
+
+TEST_CASE("Phone pairing parser limits the device header and rejects duplicate credentials") {
+    const auto parse = [](std::string_view fields) {
+        return transfer_request::parse("POST /secret/device HTTP/1.1\r\nHost: local\r\n" +
+                                       std::string(fields) + "\r\n");
+    };
+    const auto missing = parse("");
+    REQUIRE(missing);
+    CHECK(missing->device.empty());
+    CHECK_FALSE(parse("X-NotchDock-Device: \r\n"));
+    CHECK_FALSE(parse("X-NotchDock-Device: aa\r\nx-notchdock-device: bb\r\n"));
+    CHECK_FALSE(parse("X-NotchDock-Device: " + std::string(65, 'f') + "\r\n"));
+    const std::string header = "X-NotchDock-Device: " + std::string(64, 'f') + "\r\n";
+    REQUIRE(parse(header));
+    CHECK(parse(header)->device.size() == 64);
+    CHECK_FALSE(parse("X-NotchDock-Remember: 0\r\n"));
+}
 
 TEST_CASE("Desktop clock always formats weekdays, dates and times in English") {
     using namespace desktop_clock;

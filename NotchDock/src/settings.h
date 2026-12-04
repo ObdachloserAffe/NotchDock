@@ -2,6 +2,7 @@
 
 #include "window_switcher.h"
 #include "ui_motion.h"
+#include "phone_devices.h"
 #include <windows.h>
 #include <string>
 #include <memory>
@@ -38,6 +39,7 @@ public:
     void open(HINSTANCE instance, HWND owner, UINT changed);
     void close();
     void refreshClockFont();
+    void refreshPhoneDevices();
     void registerShortcuts(HWND window);
     void unregisterShortcuts();
     bool matchesShortcut(int action, WPARAM id) const {
@@ -54,6 +56,7 @@ private:
     void pick(int x, int y);
     void changeReceiveFolder(bool reset);
     void activateClockControl(int index);
+    void activatePhoneControl(int index);
     void shapeWindow();
     void centerWindow(UINT dpi);
     int shadowPadding(UINT dpi) const;
@@ -70,6 +73,9 @@ private:
     bool clockEnabled{};
     bool clockUsesAnurati{};
     int clockFocus{-1};
+    int phoneFocus{-1};
+    phone_devices::Preferences phonePreferences;
+    std::vector<phone_devices::Device> phoneDevices;
     std::wstring feedback;
     std::wstring uploadFolder;
     HWND window{};

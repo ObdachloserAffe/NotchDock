@@ -43,8 +43,17 @@ constexpr Choice themes[]{{L"Schwarz", 72}, {L"Graphit", 70}, {L"Ros\u00E9", 57}
 constexpr Choice visualizers[]{{L"Pixel", 60}, {L"Balken", 66}};
 constexpr Choice backgrounds[]{{L"Albumfarben", 103}, {L"Schlicht", 74}};
 constexpr Choice surfaces[]{{L"Vollfarbe", 86}, {L"Glas", 60}};
-constexpr PCWSTR sections[]{L"Darstellung", L"Tastenk\u00FCrzel", L"Desktop-Uhr", L"System"};
+constexpr PCWSTR sections[]{L"Darstellung", L"Tastenk\u00FCrzel", L"Desktop-Uhr", L"System", L"Handy-Transfer"};
 constexpr int systemSection = 3;
+constexpr int phoneSection = 4;
+constexpr int phoneActionLeft = width - 146;
+constexpr RECT phoneControl(int index) {
+    if (index == 0) return {phoneActionLeft, 53, width - 18, 77};
+    if (index == 1) return {phoneActionLeft, 83, width - 18, 107};
+    if (index == 2) return {phoneActionLeft, 113, width - 18, 137};
+    const int top = 149 + (index - 3) * 26;
+    return {phoneActionLeft, top, width - 18, top + 23};
+}
 constexpr int startupSwitchLeft = width - 68;
 constexpr int startupSwitchTop = 57;
 constexpr int startupSwitchWidth = 48;
@@ -416,6 +425,26 @@ void Settings::changeReceiveFolder(bool reset) {
     InvalidateRect(window, nullptr, FALSE);
 }
 
+void Settings::refreshPhoneDevices() {
+    if (!window || section != phoneSection) return;
+    phonePreferences = phone_devices::preferences();
+    phoneDevices = phone_devices::devices();
+    if (phoneFocus >= static_cast<int>(phoneDevices.size()) + 3) phoneFocus = 2;
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void Settings::activatePhoneControl(int index) {
+    const auto prefs = phone_devices::preferences();
+    bool ok = false;
+    if (index == 0) ok = phone_devices::setPreference(false, !prefs.remember);
+    else if (index == 1) ok = phone_devices::setPreference(true, !prefs.automatic);
+    else if (index == 2) ok = phone_devices::forget(std::nullopt);
+    else if (index >= 3 && static_cast<size_t>(index - 3) < phoneDevices.size())
+        ok = phone_devices::forget(phoneDevices[index - 3].id);
+    feedback = ok ? L"" : L"\u00C4nderung konnte nicht gespeichert werden.";
+    refreshPhoneDevices();
+}
+
 void Settings::pick(int x, int y) {
     const int padding = shadowPadding(GetDpiForWindow(window));
     x -= padding;
@@ -429,11 +458,25 @@ void Settings::pick(int x, int y) {
                 section = i;
                 editing = -1;
                 clockFocus = -1;
+                phoneFocus = -1;
                 feedback.clear();
+                refreshPhoneDevices();
                 InvalidateRect(window, nullptr, FALSE);
                 return;
             }
         }
+    }
+    if (section == phoneSection) {
+        const int count = 3 + static_cast<int>(phoneDevices.size());
+        for (int i = 0; i < count; ++i) {
+            const auto box = phoneControl(i);
+            if (x >= px(box.left) && x < px(box.right) && y >= px(box.top) && y < px(box.bottom)) {
+                phoneFocus = i;
+                activatePhoneControl(i);
+                break;
+            }
+        }
+        return;
     }
     if (section == 1) {
         for (int i = 0; i < 2; ++i) {
@@ -757,6 +800,35 @@ void Settings::paint() {
         text(uploadFolder.empty() ? L"Downloads\\NotchDock" : uploadFolder.c_str(),
              contentLeft, 414, width - 18, 433, muted);
     }
+    if (section == phoneSection) {
+        const auto prefs = phonePreferences;
+        const auto button = [&](int index, PCWSTR label, bool active = false) {
+            const auto box = phoneControl(index);
+            if (phoneFocus == index && GetFocus() == window) {
+                rounded(box.left - 3, box.top - 3, box.right + 3, box.bottom + 3, 13, RGB(0, 0, 0));
+                rounded(box.left - 2, box.top - 2, box.right + 2, box.bottom + 2, 12, RGB(255, 255, 255));
+            }
+            const auto fill = active ? accent : mixColor(background, accent, 12);
+            rounded(box.left, box.top, box.right, box.bottom, 11, rgb(fill));
+            text(label, box.left, box.top, box.right, box.bottom, controlInk(fill, white), false, true);
+        };
+        text(L"Ger\u00E4te merken erlauben", contentLeft, 53, phoneActionLeft - 10, 77, white, true);
+        text(L"Bekannte Ger\u00E4te automatisch zulassen", contentLeft, 83, phoneActionLeft - 10, 107, white, true);
+        text(L"Gemerkte Ger\u00E4te  \u00B7  Zuletzt genutzt", contentLeft, 113, phoneActionLeft - 10, 137, muted);
+        button(0, prefs.remember ? L"An" : L"Aus", prefs.remember);
+        button(1, prefs.automatic ? L"An" : L"Aus", prefs.automatic);
+        button(2, L"Alle vergessen");
+        if (phoneDevices.empty()) text(L"Keine gemerkten Ger\u00E4te.", contentLeft, 149, phoneActionLeft - 10, 172, muted);
+        for (size_t i = 0; i < phoneDevices.size(); ++i) {
+            const auto index = static_cast<int>(i) + 3;
+            const auto box = phoneControl(index);
+            const auto& device = phoneDevices[i];
+            const auto row = std::wstring(phone_devices::name(device.kind)) + L"   \u00B7   " + phone_devices::lastUsed(device.used);
+            text(row.c_str(), contentLeft, box.top, phoneActionLeft - 10, box.bottom, white);
+            button(index, L"Vergessen");
+        }
+        text(feedback.c_str(), contentLeft, 413, width - 18, 435, white);
+    }
     SelectObject(dc, previousFont);
     if (heading) DeleteObject(heading);
     if (body) DeleteObject(body);
@@ -864,7 +936,7 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
     case WM_PAINT: paint(); return 0;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
-        if (section == 2) InvalidateRect(window, nullptr, FALSE);
+        if (section == 2 || section == phoneSection) InvalidateRect(window, nullptr, FALSE);
         break;
     case WM_NCHITTEST: {
         const int padding = shadowPadding(GetDpiForWindow(window));
@@ -905,6 +977,29 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == VK_ESCAPE) { close(); return 0; }
+        if (message == WM_KEYDOWN && wp == VK_TAB && GetKeyState(VK_CONTROL) < 0) {
+            const int count = static_cast<int>(ARRAYSIZE(sections));
+            section = (section + (GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1)) % count;
+            clockFocus = phoneFocus = -1;
+            feedback.clear();
+            refreshPhoneDevices();
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        }
+        if (message == WM_KEYDOWN && section == phoneSection) {
+            if (wp == VK_TAB) {
+                const int count = static_cast<int>(phoneDevices.size()) + 3;
+                const bool back = GetKeyState(VK_SHIFT) < 0;
+                phoneFocus = phoneFocus < 0 ? (back ? count - 1 : 0) :
+                    (phoneFocus + (back ? count - 1 : 1)) % count;
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+            if ((wp == VK_RETURN || wp == VK_SPACE) && phoneFocus >= 0) {
+                if (!(lp & (1L << 30))) activatePhoneControl(phoneFocus);
+                return 0;
+            }
+        }
         if (message == WM_KEYDOWN && section == 2) {
             if (wp == VK_TAB) {
                 const int count = clockUsesAnurati ? 1 : static_cast<int>(ARRAYSIZE(clockControls));
