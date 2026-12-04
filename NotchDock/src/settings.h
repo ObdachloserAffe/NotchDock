@@ -20,7 +20,6 @@ struct Appearance {
     Surface surface{Surface::Solid};
     bool maximizeBehindDock{};
     bool gameStrip{};
-    bool customStart{};
     WindowSwitcher::Style switcherStyle{};
     unsigned backgroundColor() const;
     unsigned edgeColor() const;

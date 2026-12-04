@@ -89,6 +89,7 @@ Pro Testlauf OS-Build, EXE-Version, Monitorauflösung, Skalierung und Hauptmonit
   ```
 
 - [ ] Das Startsymbol und das Reglersymbol anklicken. Das native Startmenü und auf Windows 11 die Schnelleinstellungen bzw. auf Windows 10 das Info-Center öffnen sich. Die drei Linien und Griffe des Reglersymbols bei 100 % und 150 % auf klare Kanten prüfen. Uhr und Datum entsprechen den lokalen Einstellungen.
+- [ ] Die Windows-Taste einzeln drücken und **Win+E** prüfen. Das Standard-Windows-Startmenü und der Explorer öffnen sich. Bei einem Upgrade mit früher aktiviertem NotchDock-Startmenü müssen Startknopf und Windows-Taste ebenfalls das Standardmenü öffnen.
 - [ ] Das Symbol neben den Schnelleinstellungen bei LAN, WLAN und ohne physische Verbindung prüfen. Das Symbol muss ohne Neustart wechseln und bleibt auch bei aktivem VPN der physischen Verbindung zugeordnet.
 - [ ] Das Netzwerksymbol anklicken. Die Windows-Liste der verfügbaren WLAN-Netze öffnet sich. Schließen und prüfen, dass die bestehende Verbindung bestehen bleibt.
 - [ ] Das weiße Startsymbol zeigt vier quadratische Felder. Hintergrund, Hover und Aktivmarkierung sind neutral schwarz, grau oder weiß. Microsoft Store öffnen und das Store-Symbol prüfen. Falls das Windows-Symbol nicht zwischengespeichert ist, erscheint eine Einkaufstasche.

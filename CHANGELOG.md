@@ -4,6 +4,10 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ## [Unreleased]
 
+### Removed
+
+- Eigenes Startmenü aus der App entfernt. Startknopf und Windows-Taste öffnen das Standard-Windows-Startmenü.
+
 ### Added
 
 - Lizenz hinzugefügt. NotchDock steht unter der MIT-Lizenz.

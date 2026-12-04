@@ -47,7 +47,6 @@ bool requestPower(UINT action) {
     CloseHandle(token);
     return success;
 }
-constexpr WORD unusedVirtualKey = 0xE8;
 
 COLORREF rgb(unsigned color) {
     return RGB((color >> 16) & 255, (color >> 8) & 255, color & 255);
@@ -81,8 +80,6 @@ bool contains(std::wstring_view name, std::wstring_view query) {
 }
 }
 
-StartMenu* StartMenu::active{};
-
 StartMenu::StartMenu() : backdrop(std::make_unique<glass::WindowBackdrop>()) {}
 StartMenu::~StartMenu() {
     configure(nullptr, false);
@@ -90,54 +87,8 @@ StartMenu::~StartMenu() {
 }
 
 void StartMenu::configure(HWND owner, bool enabled) {
-    if (!enabled || !owner) {
-        if (hook) UnhookWindowsHookEx(hook);
-        hook = nullptr;
-        if (active == this) active = nullptr;
-        candidate = 0;
-        dock = nullptr;
-        if (window) DestroyWindow(window);
-        return;
-    }
-    dock = owner;
-    if (!hook) {
-        hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard, GetModuleHandleW(nullptr), 0);
-        if (hook) active = this;
-    }
-}
-
-LRESULT CALLBACK StartMenu::keyboard(int code, WPARAM message, LPARAM data) {
-    if (code != HC_ACTION || !active) return CallNextHookEx(nullptr, code, message, data);
-    auto& self = *active;
-    const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
-    if (key.flags & LLKHF_INJECTED) return CallNextHookEx(nullptr, code, message, data);
-    const bool released = (key.flags & LLKHF_UP) != 0;
-    const bool windows = key.vkCode == VK_LWIN || key.vkCode == VK_RWIN;
-    if (!released) {
-        if (!windows || (self.candidate && self.candidate != key.vkCode)) {
-            self.candidate = 0;
-        } else if (!(GetAsyncKeyState(key.vkCode) & 0x8000) &&
-                   !(GetAsyncKeyState(key.vkCode == VK_LWIN ? VK_RWIN : VK_LWIN) & 0x8000) &&
-                   !(GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
-                   !(GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
-                   !(GetAsyncKeyState(VK_MENU) & 0x8000)) {
-            self.candidate = key.vkCode;
-        }
-    } else if (windows && std::exchange(self.candidate, 0u) == key.vkCode) {
-        // Keep the original Win-down available for system shortcuts. Complete only a
-        // solo tap with an unused virtual key so the shell does not open native Start.
-        INPUT input[3]{};
-        for (auto& entry : input) entry.type = INPUT_KEYBOARD;
-        input[0].ki.wVk = input[1].ki.wVk = unusedVirtualKey;
-        input[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        input[2].ki.wVk = static_cast<WORD>(key.vkCode);
-        input[2].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
-        if (SendInput(ARRAYSIZE(input), input, sizeof(INPUT)) == ARRAYSIZE(input)) {
-            PostMessageW(self.dock, openMessage, 0, 0);
-            return 1;
-        }
-    }
-    return CallNextHookEx(nullptr, code, message, data);
+    dock = enabled ? owner : nullptr;
+    if (!dock && window) DestroyWindow(window);
 }
 
 bool StartMenu::toggle(const Appearance& appearance, std::vector<Launcher::Shortcut> shortcuts) {

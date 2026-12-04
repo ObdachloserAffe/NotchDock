@@ -8,7 +8,6 @@
 #include "diagnostics.h"
 #include "palette.h"
 #include "settings.h"
-#include "start_menu.h"
 #include "glass.h"
 #include "glass_backdrop.h"
 #include "launcher.h"
@@ -250,7 +249,6 @@ struct Dock::State {
     HANDLE routeEvents{};
     Network network{Network::Offline};
     Appearance appearance;
-    StartMenu startMenu;
     std::vector<App> apps;
     std::vector<App> pinned;
     std::vector<size_t> hiddenPins;
@@ -1606,30 +1604,9 @@ struct Dock::State {
         }
     }
 
-    void openStart() {
-        if (appearance.customStart) {
-            std::vector<Launcher::Shortcut> shortcuts;
-            shortcuts.reserve(pinned.size());
-            for (const auto& pin : pinned) {
-                auto name = pin.title;
-                if (!pin.packaged) {
-                    const auto start = pin.launcher.find_last_of(L"\\/") + 1;
-                    const auto filename = std::wstring_view(pin.launcher).substr(start);
-                    if (filename.size() > 4 && _wcsicmp(filename.data() + filename.size() - 4, L".exe") == 0)
-                        name = filename.substr(0, filename.size() - 4);
-                } else if (pin.store) {
-                    name = L"Microsoft Store";
-                }
-                shortcuts.push_back({std::move(name), pin.launcher});
-            }
-            if (startMenu.toggle(appearance, std::move(shortcuts))) return;
-        }
-        shortcut();
-    }
-
     void activate(const Button& button) {
         switch (button.action) {
-        case Action::Start: openStart(); break;
+        case Action::Start: shortcut(); break;
         case Action::Settings: shortcut('A'); break;
         case Action::Network:
             if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", L"ms-availablenetworks:",
@@ -1769,9 +1746,6 @@ struct Dock::State {
             closePreview();
             dismissMenu();
             return 0;
-        case StartMenu::openMessage:
-            openStart();
-            return 0;
         case networkMessage: {
             const auto updated = networkStatus();
             if (updated != network) {
@@ -1781,7 +1755,6 @@ struct Dock::State {
             return 0;
         }
         case WM_DESTROY:
-            startMenu.configure(nullptr, false);
             closePreview();
             liveGlass.sync(window, false);
             dismissMenu();
@@ -1815,8 +1788,6 @@ void Dock::setAppearance(const Appearance& appearance) {
     if (!state) return;
     const bool modeChanged = state->appearance.surface != appearance.surface;
     state->appearance = appearance;
-    state->startMenu.configure(state->window, appearance.customStart);
-    state->startMenu.setAppearance(appearance);
     state->syncWorkArea();
     if (state->window) {
         if (modeChanged) {

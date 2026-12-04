@@ -23,6 +23,8 @@ Screenshots folgen.
 
 Beim normalen Start übernimmt NotchDock die Haupt-Taskleiste. Beim Beenden kehrt die Windows-Taskleiste zurück. Wenn du sie beim Start behalten möchtest, beende NotchDock und füge im Feld **Ziel** einer Verknüpfung hinter dem EXE-Pfad ein Leerzeichen und `--no-taskbar` hinzu. Starte die App dann über diese Verknüpfung.
 
+Der Startknopf in der NotchDock-Taskleiste und die Windows-Taste öffnen das Standard-Windows-Startmenü.
+
 Für ein **Update** führst du das neuere Setup aus. Zum **Deinstallieren** öffnest du in den Windows-Einstellungen die App-Liste und wählst bei **NotchDock** die Option **Deinstallieren**. Der zugehörige Autostart-Eintrag wird dabei entfernt.
 
 ## Netzwerk, Songtexte und Geräte
