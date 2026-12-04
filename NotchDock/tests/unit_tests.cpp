@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "clipboard_budget.h"
+#include "clock_glyphs.h"
 #include "lyrics.h"
 #include "phone_share.h"
 #include "transfer_filenames.h"
@@ -9,6 +10,27 @@
 
 #include <algorithm>
 #include <array>
+
+TEST_CASE("Desktop clock formats dates and twelve-hour times") {
+    using namespace desktop_clock;
+    CHECK(formatDate(4, L"DECEMBER", 2026) == L"4 DECEMBER, 2026.");
+    CHECK(formatDate(14, L"SEPTEMBER", 2018) == L"14 SEPTEMBER, 2018.");
+    CHECK(formatTime(11, 14) == L"- 11:14 AM -");
+    CHECK(formatTime(21, 5) == L"- 9:05 PM -");
+    CHECK(formatTime(0, 0) == L"- 12:00 AM -");
+    CHECK(formatTime(12, 0) == L"- 12:00 PM -");
+}
+
+TEST_CASE("Desktop clock draws every English and German weekday") {
+    constexpr std::wstring_view weekdays[]{
+        L"MONDAY", L"TUESDAY", L"WEDNESDAY", L"THURSDAY", L"FRIDAY", L"SATURDAY", L"SUNDAY",
+        L"MONTAG", L"DIENSTAG", L"MITTWOCH", L"DONNERSTAG", L"FREITAG", L"SAMSTAG", L"SONNTAG"
+    };
+    for (const auto weekday : weekdays) {
+        CHECK(std::ranges::all_of(weekday, [](wchar_t letter) { return !desktop_clock::strokes(letter).empty(); }));
+    }
+    CHECK(desktop_clock::strokes(L'\u00C9').empty());
+}
 
 TEST_CASE("Upload names decode UTF-8 and replace forbidden characters") {
     using transfer_filenames::uploadName;

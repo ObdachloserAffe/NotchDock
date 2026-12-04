@@ -34,6 +34,7 @@
 #include "settings.h"
 #include "glass.h"
 #include "glass_backdrop.h"
+#include "desktop_clock.h"
 #include "game_strip.h"
 
 namespace {
@@ -58,8 +59,6 @@ constexpr UINT_PTR desktopClockTimer = 13;
 constexpr UINT_PTR glassTimer = 14;
 constexpr UINT_PTR gameStripTimer = 15;
 constexpr UINT_PTR renderRetryTimer = 16;
-constexpr int desktopClockWidth = 520;
-constexpr int desktopClockHeight = 112;
 constexpr UINT phoneShareLifetime = 5 * 60 * 1000;
 constexpr UINT redrawMessage = WM_APP;
 constexpr UINT openViewMessage = WM_APP + 13;
@@ -408,43 +407,12 @@ public:
     }
 
     bool drawDesktopClock(HWND window, POINT position, UINT dpi, const SYSTEMTIME& now) {
-        const SIZE size{MulDiv(desktopClockWidth, dpi, 96), MulDiv(desktopClockHeight, dpi, 96)};
+        const SIZE size{MulDiv(desktop_clock::width, dpi, 96), MulDiv(desktop_clock::height, dpi, 96)};
         if ((width != size.cx || height != size.cy) && !allocate(size)) {
             reset();
             return false;
         }
-        if (!clockFormat) {
-            if (!makeFormat(39, DWRITE_FONT_WEIGHT_SEMI_BOLD, clockFormat, L"Bahnschrift"))
-                return false;
-            clockFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
-        wchar_t weekday[64]{}, date[96]{}, time[32]{};
-        GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &now, L"dddd", weekday, ARRAYSIZE(weekday), nullptr);
-        GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &now, L"d. MMMM yyyy", date, ARRAYSIZE(date), nullptr);
-        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &now, nullptr, time, ARRAYSIZE(time));
-        CharUpperBuffW(weekday, static_cast<DWORD>(wcslen(weekday)));
-        CharUpperBuffW(date, static_cast<DWORD>(wcslen(date)));
-        std::wstring spacedDay;
-        for (wchar_t letter : std::wstring_view(weekday)) {
-            if (!spacedDay.empty()) spacedDay += L'\u2009';
-            spacedDay += letter;
-        }
-        const float scale = static_cast<float>(dpi) / 96;
-        target->BeginDraw();
-        target->Clear(D2D1::ColorF(0, 0.0f));
-        target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
-        detailFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        titleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        const auto clockText = [&](std::wstring_view value, IDWriteTextFormat* format, float top, float bottom) {
-            text(value, format, {1, top + 2, desktopClockWidth + 1, bottom + 2}, 0x26303A);
-            text(value, format, {0, top, desktopClockWidth, bottom}, 0xFFF8F0);
-        };
-        clockText(spacedDay, clockFormat.Get(), 3, 61);
-        clockText(date, detailFormat.Get(), 63, 82);
-        clockText(time, titleFormat.Get(), 83, 108);
-        detailFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        titleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        target->SetTransform(D2D1::Matrix3x2F::Identity());
+        if (!desktop_clock::draw(*factory.Get(), *textFactory.Get(), *target.Get(), *brush.Get(), dpi, now)) return false;
         return present(window, position, size);
     }
 
@@ -1683,7 +1651,6 @@ private:
     ComPtr<ID2D1PathGeometry> compactOutline;
     ComPtr<IDWriteFactory> textFactory;
     ComPtr<IDWriteTextFormat> titleFormat;
-    ComPtr<IDWriteTextFormat> clockFormat;
     ComPtr<IDWriteTextFormat> trackFormat;
     ComPtr<IDWriteTextFormat> artistFormat;
     ComPtr<IDWriteTextFormat> lyricFormat;
@@ -1891,11 +1858,10 @@ private:
     void raiseIsland() {
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        lowerDesktopClock();
         const HWND foreground = GetForegroundWindow();
         if (!foreground || foreground == GetShellWindow() || foreground == hwnd || foreground == desktopClock ||
             (GetWindowLongPtrW(foreground, GWL_EXSTYLE) & WS_EX_TOPMOST)) return;
-        if (desktopClock) SetWindowPos(desktopClock, foreground, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         for (const auto& card : desktopCards) {
             if (card.window && (!widgetDrag || widgetDrag->index != card.index)) {
                 SetWindowPos(card.window, foreground, 0, 0, 0, 0,
@@ -1934,12 +1900,31 @@ private:
         if (const auto window = std::exchange(desktopClock, nullptr)) DestroyWindow(window);
     }
 
+    void lowerDesktopClock() {
+        if (!desktopClock) return;
+        // Keep the clock above Explorer's desktop surface and below application windows.
+        HWND desktop = GetShellWindow();
+        if (!desktop || !FindWindowExW(desktop, nullptr, L"SHELLDLL_DefView", nullptr)) {
+            for (HWND worker = nullptr; (worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr));) {
+                if (IsWindowVisible(worker) && FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr)) {
+                    desktop = worker;
+                    break;
+                }
+            }
+        }
+        const HWND above = desktop ? GetWindow(desktop, GW_HWNDPREV) : nullptr;
+        if (above == desktopClock) return;
+        const bool normalBand = above && !(GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST);
+        SetWindowPos(desktopClock, normalBand ? above : HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+
     void refreshDesktopClock() {
         if (!desktopClock) return;
         const auto monitor = primaryMonitor();
-        const UINT clockDpi = GetDpiForWindow(desktopClock);
+        const UINT clockDpi = dpi;
         const POINT position{monitor.left + (monitor.right - monitor.left -
-            MulDiv(desktopClockWidth, clockDpi, 96)) / 2,
+            MulDiv(desktop_clock::width, clockDpi, 96)) / 2,
             monitor.top + (monitor.bottom - monitor.top) / 5};
         SYSTEMTIME now{};
         GetLocalTime(&now);
@@ -1947,6 +1932,7 @@ private:
             closeDesktopClock();
             return;
         }
+        lowerDesktopClock();
         SetTimer(hwnd, desktopClockTimer, 60000 - now.wSecond * 1000 - now.wMilliseconds, nullptr);
     }
 
@@ -1965,7 +1951,7 @@ private:
         refreshDesktopClock();
         if (desktopClock) {
             ShowWindow(desktopClock, SW_SHOWNOACTIVATE);
-            raiseIsland();
+            lowerDesktopClock();
         }
     }
 
@@ -2205,6 +2191,7 @@ private:
         layoutPending = false;
         syncGlassTimer();
         redraw();
+        refreshDesktopClock();
     }
 
     bool motionActive() const {
@@ -3119,8 +3106,8 @@ private:
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
             queueLayout();
-            refreshDesktopClock();
             return 0;
+        case WM_FONTCHANGE:
         case WM_TIMECHANGE:
         case WM_SETTINGCHANGE:
             refreshDesktopClock();

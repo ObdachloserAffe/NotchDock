@@ -6,6 +6,7 @@ target_compile_features(NotchDock PRIVATE cxx_std_20)
 target_sources(NotchDock PRIVATE src/game_strip.cpp src/diagnostics.cpp)
 target_sources(NotchDock PRIVATE src/window_preview_capture.cpp src/window_switcher.cpp)
 target_sources(NotchDock PRIVATE src/lyrics_parse.cpp)
+target_sources(NotchDock PRIVATE src/desktop_clock.cpp)
 target_link_libraries(NotchDock PRIVATE d3d11)
 target_link_libraries(NotchDock PRIVATE pdh)
 target_compile_definitions(NotchDock PRIVATE

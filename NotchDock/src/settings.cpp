@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "desktop_clock.h"
 #include "glass.h"
 #include "glass_backdrop.h"
 
@@ -272,6 +273,7 @@ int Settings::shadowPadding(UINT dpi) const {
 
 void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
     const HWND foreground = GetForegroundWindow();
+    clockUsesAnurati = desktop_clock::hasAnurati();
     const bool created = !window;
     if (!window) {
         WNDCLASSW definition{};
@@ -642,6 +644,8 @@ void Settings::paint() {
              contentLeft, 84, contentLeft + 197, 110,
              controlInk(clockEnabled ? accent : mixColor(background, accent, 12),
                         clockEnabled ? rgb(background) : white), false, true);
+        text(clockUsesAnurati ? L"Schrift: Anurati (installiert)" : L"Schrift: Standard",
+             contentLeft, 117, width - 18, 141, muted);
     }
     if (section == systemSection) {
         const auto drawSwitch = [&](int top, bool enabled) {
@@ -798,6 +802,10 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
         break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
+    case WM_FONTCHANGE:
+        clockUsesAnurati = desktop_clock::hasAnurati();
+        if (section == 2) InvalidateRect(window, nullptr, FALSE);
+        break;
     case WM_NCHITTEST: {
         const int padding = shadowPadding(GetDpiForWindow(window));
         if (!padding) return HTCLIENT;

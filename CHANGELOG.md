@@ -6,6 +6,7 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ### Changed
 
+- Desktop-Uhr im Mond-Stil mit weit gesperrtem Wochentag, zentriertem Datum und 12-Stunden-Zeit. Lokal installiertes Anurati wird optional verwendet.
 - Glas-Hintergründe mit weicherem Filter rekonstruiert. Die Einstellungen erhalten einen helleren Lichtsaum, einen weichen Außenschatten und eine etwas dichtere Seitenleiste.
 
 - Live-Glas für Notch, Taskleiste und Einstellungen mit klarerem Hintergrund, stärkerer Randlinse und gerichtetem Lichtsaum überarbeitet.

@@ -66,6 +66,7 @@ private:
     int section{};
     int editing{-1};
     bool clockEnabled{};
+    bool clockUsesAnurati{};
     std::wstring feedback;
     std::wstring uploadFolder;
     HWND window{};
