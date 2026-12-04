@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <string>
 #include <memory>
+#include <vector>
 
 namespace glass { class WindowBackdrop; }
 
@@ -70,4 +71,7 @@ private:
     UINT changed{};
     Appearance values;
     std::unique_ptr<glass::WindowBackdrop> liveGlass;
+    std::vector<unsigned> moveTint;
+    SIZE moveTintSize{};
+    unsigned moveTintColor{};
 };

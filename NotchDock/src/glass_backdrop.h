@@ -2,6 +2,7 @@
 
 #include "glass.h"
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <condition_variable>
@@ -155,6 +156,7 @@ public:
     const std::vector<unsigned>& image() const { return current.image; }
     int columns() const { return current.columns; }
     int rows() const { return current.rows; }
+    RECT bounds() const { return current.request.area; }
     uint64_t version() const { return revision; }
 
     static constexpr UINT sampleMessage = WM_APP + 31;
@@ -250,16 +252,23 @@ public:
         if (!running) return;
         moving = true;
         waitingForFinal = false;
-        lastMoveSample = GetTickCount64();
+        moveMonitor = nullptr;
+        updateMovePeriod(window);
+        nextMoveSample = Clock::now() + movePeriod;
+        nextMoveFrame = {};
+        lastPaintBounds = {};
         requestMoveSample(window, false);
     }
 
     void move(HWND window) {
         if (!moving) return;
-        const auto now = GetTickCount64();
-        if (now - lastMoveSample < 33) return;
-        lastMoveSample = now;
-        requestMoveSample(window, false);
+        updateMovePeriod(window);
+        const auto now = Clock::now();
+        if (now >= nextMoveSample) {
+            nextMoveSample = advance(nextMoveSample, now);
+            requestMoveSample(window, false);
+        }
+        repaintMove(window, now);
     }
 
     void endMove(HWND window) {
@@ -273,10 +282,12 @@ public:
         RECT area{};
         if ((!moving && !waitingForFinal) || !GetWindowRect(window, &area)) return;
         if (backdrop.consume(area, GetDpiForWindow(window), moving)) {
-            if (!moving) waitingForFinal = false;
-            InvalidateRect(window, nullptr, FALSE);
-            // Present promptly even if mouse input keeps the modal loop busy.
-            if (moving) UpdateWindow(window);
+            if (moving) {
+                repaintMove(window, Clock::now());
+            } else {
+                waitingForFinal = false;
+                InvalidateRect(window, nullptr, FALSE);
+            }
         }
     }
 
@@ -288,10 +299,54 @@ public:
 
     uint64_t version() const { return backdrop.version(); }
 
+    struct SampleGrid {
+        std::vector<int> x, y;
+    };
+
+    SampleGrid moveGrid(HWND window, int width, int height) const {
+        RECT area{};
+        if ((!moving && !waitingForFinal) || backdrop.image().empty() || !GetWindowRect(window, &area)) return {};
+        const auto captured = backdrop.bounds();
+        SampleGrid grid{std::vector<int>(width), std::vector<int>(height)};
+        for (int x = 0; x < width; ++x)
+            grid.x[x] = sampleCoordinate(x + area.left - captured.left, captured.right - captured.left, backdrop.columns());
+        for (int y = 0; y < height; ++y)
+            grid.y[y] = sampleCoordinate(y + area.top - captured.top, captured.bottom - captured.top, backdrop.rows());
+        return grid;
+    }
+
+    unsigned sample(int x, int y, const SampleGrid& grid) const {
+        const unsigned sx = grid.x[x], sy = grid.y[y];
+        const unsigned left = sx >> 8, top = sy >> 8;
+        const unsigned right = std::min(left + 1, static_cast<unsigned>(backdrop.columns() - 1));
+        const unsigned bottom = std::min(top + 1, static_cast<unsigned>(backdrop.rows() - 1));
+        const auto* first = backdrop.image().data() + static_cast<size_t>(top) * backdrop.columns();
+        const auto* last = backdrop.image().data() + static_cast<size_t>(bottom) * backdrop.columns();
+        return lerpRgb(lerpRgb(first[left], first[right], sx & 255),
+                       lerpRgb(last[left], last[right], sx & 255), sy & 255) | 0xFF000000;
+    }
+
     unsigned sample(int x, int y, int width, int height) const {
-        const int sx = std::clamp(static_cast<int>((2LL * x + 1) * backdrop.columns() * 128 / width) - 128,
-            0, (backdrop.columns() - 1) * 256);
-        const int sy = std::clamp(static_cast<int>((2LL * y + 1) * backdrop.rows() * 128 / height) - 128, 0, (backdrop.rows() - 1) * 256);
+        return sampleFixed(sampleCoordinate(x, width, backdrop.columns()), sampleCoordinate(y, height, backdrop.rows()));
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    static int sampleCoordinate(int position, int size, int samples) {
+        return static_cast<int>(std::clamp((2LL * position + 1) * samples * 128 / size - 128,
+                                          0LL, (samples - 1) * 256LL));
+    }
+
+    static unsigned lerpRgb(unsigned from, unsigned to, unsigned weight) {
+        constexpr unsigned redBlue = 0x00FF00FF, green = 0x0000FF00;
+        const unsigned remaining = 256 - weight;
+        // The gaps between channels keep the weighted sums independent.
+        return ((((from & redBlue) * remaining + (to & redBlue) * weight) >> 8) & redBlue) |
+               ((((from & green) * remaining + (to & green) * weight) >> 8) & green);
+    }
+
+    unsigned sampleFixed(int sx, int sy) const {
         const int left = sx / 256, top = sy / 256;
         const int right = std::min(left + 1, backdrop.columns() - 1);
         const int bottom = std::min(top + 1, backdrop.rows() - 1);
@@ -307,7 +362,42 @@ public:
         return color;
     }
 
-private:
+    void updateMovePeriod(HWND window) {
+        const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if (monitor == moveMonitor) return;
+        moveMonitor = monitor;
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        unsigned refresh = 60;
+        if (GetMonitorInfoW(monitor, &info) &&
+            EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+            (mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1) {
+            refresh = std::min<unsigned>(mode.dmDisplayFrequency, 120);
+        }
+        movePeriod = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / refresh));
+        nextMoveSample = nextMoveFrame = Clock::now();
+    }
+
+    Clock::time_point advance(Clock::time_point deadline, Clock::time_point now) const {
+        return std::max(deadline + movePeriod, now + movePeriod / 2);
+    }
+
+    void repaintMove(HWND window, Clock::time_point now) {
+        RECT area{};
+        if (now < nextMoveFrame || backdrop.image().empty() || !GetWindowRect(window, &area)) return;
+        if (backdrop.version() == lastPaintVersion && EqualRect(&area, &lastPaintBounds)) return;
+        lastPaintBounds = area;
+        lastPaintVersion = backdrop.version();
+        // Software composition is costly even when capture runs on the worker.
+        const auto framePeriod = std::max(movePeriod,
+            std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(22223)));
+        nextMoveFrame = std::max(nextMoveFrame + framePeriod, now + framePeriod / 2);
+        InvalidateRect(window, nullptr, FALSE);
+        UpdateWindow(window);
+    }
+
     bool requestMoveSample(HWND window, bool final) {
         RECT area{};
         if (!IsWindowVisible(window) || IsIconic(window) || !GetWindowRect(window, &area)) return false;
@@ -318,6 +408,10 @@ private:
     AsyncBackdrop backdrop;
     bool running{};
     bool moving{}, waitingForFinal{};
-    ULONGLONG lastMoveSample{};
+    HMONITOR moveMonitor{};
+    Clock::duration movePeriod{std::chrono::microseconds(16667)};
+    Clock::time_point nextMoveSample{}, nextMoveFrame{};
+    RECT lastPaintBounds{};
+    uint64_t lastPaintVersion{};
 };
 }

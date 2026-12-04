@@ -601,18 +601,39 @@ void Settings::paint() {
         glass::Stop stops[5];
         glass::surfaceStops(background, stops);
         const bool hasBackdrop = liveGlass->ready(window);
+        const auto moveGrid = liveGlass->moveGrid(window, client.right, client.bottom);
+        const bool reproject = !moveGrid.x.empty();
+        const int cornerExtent = static_cast<int>(std::ceil(corner + border));
+        if (reproject && (moveTintSize.cx != client.right || moveTintSize.cy != client.bottom ||
+                          moveTintColor != background)) {
+            moveTint.resize(static_cast<size_t>(client.right) * client.bottom);
+            for (int y = 0; y < client.bottom; ++y) {
+                for (int x = 0; x < client.right; ++x) {
+                    moveTint[static_cast<size_t>(y) * client.right + x] = glass::pixel(stops,
+                        static_cast<float>(x), static_cast<float>(y), client.right * 0.25f,
+                        static_cast<float>(client.bottom));
+                }
+            }
+            moveTintSize = {client.right, client.bottom};
+            moveTintColor = background;
+        }
         for (int y = 0; y < client.bottom; ++y) {
             for (int x = 0; x < client.right; ++x) {
                 auto& pixel = frame.pixels[y * client.right + x];
                 const unsigned color = pixel & 0xFFFFFF;
-                const unsigned outer = glass::roundedCoverage(x, y, client.right, client.bottom, corner);
+                const bool interior = reproject && x >= cornerExtent && x < client.right - cornerExtent &&
+                    y >= cornerExtent && y < client.bottom - cornerExtent;
+                const unsigned outer = interior ? 255 :
+                    glass::roundedCoverage(x, y, client.right, client.bottom, corner);
                 if (!outer) { pixel = 0; continue; }
                 if (color == background) {
-                    pixel = glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
+                    pixel = reproject ? moveTint[static_cast<size_t>(y) * client.right + x] :
+                        glass::pixel(stops, static_cast<float>(x), static_cast<float>(y),
                         client.right * 0.25f, static_cast<float>(client.bottom));
                     if (hasBackdrop)
-                        pixel = glass::over(pixel, liveGlass->sample(x, y, client.right, client.bottom));
-                    const unsigned inner = glass::roundedCoverage(x, y, client.right, client.bottom,
+                        pixel = glass::over(pixel, reproject ? liveGlass->sample(x, y, moveGrid) :
+                            liveGlass->sample(x, y, client.right, client.bottom));
+                    const unsigned inner = interior ? 255 : glass::roundedCoverage(x, y, client.right, client.bottom,
                                                                  std::max(0.0f, corner - border), border);
                     if (inner < outer) {
                         const auto rim = glass::pixel(glass::rimStops, static_cast<float>(x),
@@ -702,6 +723,8 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
     }
     case WM_NCDESTROY:
         liveGlass->sync(window, false);
+        std::vector<unsigned>().swap(moveTint);
+        moveTintSize = {};
         return DefWindowProcW(std::exchange(window, nullptr), message, wp, lp);
     default: break;
     }
