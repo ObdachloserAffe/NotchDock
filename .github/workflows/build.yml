@@ -14,9 +14,11 @@ jobs:
         shell: pwsh
         working-directory: NotchDock
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 2>&1 | Tee-Object -FilePath build.log
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DNOTCHDOCK_BUILD_TESTS=ON 2>&1 | Tee-Object -FilePath build.log
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build --config Release 2>&1 | Tee-Object -FilePath build.log -Append
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error 2>&1 | Tee-Object -FilePath build.log -Append
           exit $LASTEXITCODE
       - name: Save failure log
         if: failure()

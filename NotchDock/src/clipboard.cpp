@@ -1,4 +1,5 @@
 #include "clipboard.h"
+#include "clipboard_budget.h"
 #include "diagnostics.h"
 
 #include <shellapi.h>
@@ -16,8 +17,6 @@
 namespace {
 constexpr size_t maxEntry = 12 * 1024 * 1024;
 constexpr size_t maxImage = 40 * 1024 * 1024;
-constexpr size_t maxHistory = 64 * 1024 * 1024;
-constexpr size_t maxCount = 24;
 constexpr double previewEdge = 256.0;
 
 struct OpenedClipboard {
@@ -229,10 +228,6 @@ Snapshot readClipboard(HWND window, DWORD& sequence) {
     return {std::move(entry)};
 }
 
-size_t bytesUsed(const Entry& entry) {
-    return entry.data.size() + entry.preview.size() +
-        (entry.title.size() + entry.detail.size()) * sizeof(wchar_t);
-}
 }
 
 struct ClipboardHistory::State {
@@ -295,13 +290,9 @@ struct ClipboardHistory::State {
                     return old->format == item->format && old->data == item->data;
                 });
                 next.insert(next.begin(), std::move(item));
-                size_t total{}, keep{};
-                for (const auto& current : next) {
-                    total += bytesUsed(*current);
-                    if (total > maxHistory || keep == maxCount) break;
-                    ++keep;
-                }
-                next.resize(keep);
+                next.resize(clipboard_budget::retainedCount(next, [](const auto& current) {
+                    return clipboard_budget::bytesUsed(*current);
+                }));
                 const std::lock_guard guard(mutex);
                 if (owner && generation == request && !stop.stop_requested()) {
                     processed = std::move(next);
