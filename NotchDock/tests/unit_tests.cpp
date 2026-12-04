@@ -5,6 +5,7 @@
 #include "clock_glyphs.h"
 #include "lyrics.h"
 #include "phone_devices.h"
+#include "transfer_address.h"
 #include "phone_share.h"
 #include "transfer_filenames.h"
 #include "transfer_request.h"
@@ -13,6 +14,42 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+
+TEST_CASE("Phone server selects private networks and accepts only on-link private peers") {
+    using namespace transfer_address;
+    constexpr auto ip = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        return (a << 24) | (b << 16) | (c << 8) | d;
+    };
+    for (auto address : {ip(10,1,2,3), ip(172,16,0,1), ip(172,20,10,2), ip(172,31,255,255),
+                         ip(192,168,1,5), ip(169,254,1,1)}) CHECK(local(address));
+    for (auto address : {ip(172,15,0,1), ip(172,32,0,1), ip(8,8,8,8)}) CHECK_FALSE(local(address));
+    CHECK(peerAllowed(ip(172,20,10,2), ip(172,20,10,1), 28));
+    CHECK_FALSE(peerAllowed(ip(172,20,10,2), ip(172,20,10,17), 28));
+    CHECK_FALSE(peerAllowed(ip(172,20,10,2), ip(172,15,0,1), 7));
+    CHECK_FALSE(peerAllowed(ip(10,1,2,3), ip(10,1,2,4), 0));
+    CHECK_FALSE(peerAllowed(ip(10,1,2,3), ip(10,1,2,4), 33));
+    CHECK(adapterPriority(true, true, true, false) > adapterPriority(true, false, true, false));
+    CHECK(adapterPriority(true, false, false, false) > adapterPriority(false, true, false, false));
+    CHECK(adapterPriority(true, false, true, false) > adapterPriority(true, false, true, true));
+}
+
+TEST_CASE("HTTPS link and plaintext hint use the selected authority without leaking a session path") {
+    using namespace transfer_address;
+    constexpr std::string_view authority = "172.20.10.2:53001", token = "sessionToken";
+    constexpr std::string_view origin = "https://172.20.10.2:53001";
+    CHECK(httpsLink(authority, token) == "https://172.20.10.2:53001/sessionToken/");
+    CHECK(matchesOrigin(authority, origin, true, authority, origin));
+    CHECK(matchesOrigin(authority, "", false, authority, origin));
+    CHECK_FALSE(matchesOrigin("172.20.10.2", origin, true, authority, origin));
+    CHECK_FALSE(matchesOrigin(authority, "http://172.20.10.2:53001", true, authority, origin));
+    CHECK_FALSE(matchesOrigin(authority, "", true, authority, origin));
+    const auto response = httpsRequired(authority);
+    CHECK(response.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    CHECK(response.ends_with("\r\n\r\nBitte https://172.20.10.2:53001/ verwenden"));
+    CHECK(response.find(token) == response.npos);
+    CHECK(response.find("Set-Cookie") == response.npos);
+    CHECK(response.find("Location:") == response.npos);
+}
 
 TEST_CASE("Phone device tokens use 256 random bits and SHA-256") {
     using namespace phone_devices;

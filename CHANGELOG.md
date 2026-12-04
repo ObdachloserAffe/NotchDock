@@ -19,6 +19,8 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ### Added
 
+- Der Handy-Transfer verwendet HTTPS mit eigenem Zertifikat pro Sitzung. Die Notch zeigt Fingerabdruck und vollständigen kopierbaren QR-Link.
+
 - Der Handy-Transfer kann Geräte nach Zustimmung im Browser und am PC merken. Weitere Sitzungen verwenden einen neuen QR-Code und rotieren das Geräte-Token. Die Geräte lassen sich in den Einstellungen verwalten.
 - Die Wochentage der Desktop-Uhr verwenden eine kräftigere geometrische Strichschrift mit flachen Enden und sichtbaren Stencil-Lücken.
 - Die Desktop-Uhr zeigt Wochentag und Monat immer auf Englisch. Die eigene geometrische Strichschrift verwendet Linien, Kreisbögen und abgestimmte Buchstabenabstände.
@@ -36,6 +38,8 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 ## [0.1.3.0] - 2026-11-30
 
 ### Added
+
+- Der Handy-Transfer verwendet HTTPS mit eigenem Zertifikat pro Sitzung. Die Notch zeigt Fingerabdruck und vollständigen kopierbaren QR-Link.
 
 - Optionales NotchDock-Startmenü mit App-Suche, angehefteten Apps und Energieaktionen.
 

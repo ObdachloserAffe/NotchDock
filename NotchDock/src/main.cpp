@@ -75,7 +75,7 @@ constexpr UINT redrawDesktopMessage = WM_APP + 5;
 constexpr int expandedWidth = 460;
 constexpr int expandedHeight = 174;
 constexpr int phoneWidth = 180;
-constexpr int phoneHeight = 322;
+constexpr int phoneHeight = 440;
 constexpr int lyricsWidth = 226;
 constexpr int lyricsHeight = 216;
 constexpr int cameraWidth = 208;
@@ -153,9 +153,10 @@ constexpr D2D1_RECT_F clipboardCard(size_t slot) {
 }
 constexpr auto clearShelf = D2D1_RECT_F{405, 41, 430, 65};
 constexpr auto sendPhone = D2D1_RECT_F{203, 41, 331, 65};
-constexpr auto finishPhone = D2D1_RECT_F{454, 284, 629, 309};
-constexpr auto approvePhone = D2D1_RECT_F{454, 247, 536, 276};
-constexpr auto declinePhone = D2D1_RECT_F{542, 247, 629, 276};
+constexpr auto finishPhone = D2D1_RECT_F{454, 402, 629, 429};
+constexpr auto approvePhone = D2D1_RECT_F{454, 363, 536, 393};
+constexpr auto declinePhone = D2D1_RECT_F{542, 363, 629, 393};
+constexpr auto copyPhone = D2D1_RECT_F{454, 229, 629, 254};
 constexpr auto closePhone = D2D1_RECT_F{608, 8, 632, 30};
 constexpr auto lyricsButton = D2D1_RECT_F{367, 7, 432, 32};
 constexpr auto closeLyrics = D2D1_RECT_F{652, 10, 676, 33};
@@ -1270,21 +1271,27 @@ private:
                 }
             }
             target->SetAntialiasMode(previous);
+            text(share.url(), detailFormat.Get(), {454, 187, 630, 225}, palette::secondary);
+            label(copyPhone, L"Link kopieren", true);
+            text(std::wstring(L"SHA-256: ") + std::wstring(share.fingerprint()), detailFormat.Get(),
+                 {454, 257, 630, 278}, palette::foreground);
+            text(L"Im Browser unter Zertifikatdetails vergleichen", detailFormat.Get(),
+                 {454, 279, 630, 307}, palette::secondary);
             const auto approval = share.approval();
             if (approval != PhoneShare::Approval::None) {
                 const bool remember = approval == PhoneShare::Approval::Remember;
                 text(remember ? L"Gekoppeltes Ger\u00E4t merken?" : L"Bekanntes Ger\u00E4t zulassen?",
-                     detailFormat.Get(), {454, 190, 630, 220}, palette::foreground);
+                     detailFormat.Get(), {454, 307, 630, 333}, palette::foreground);
                 text(L"Nur im eigenen WLAN best\u00E4tigen.", detailFormat.Get(),
-                     {454, 218, 630, 245}, palette::secondary);
+                     {454, 333, 630, 362}, palette::secondary);
                 label(approvePhone, remember ? L"Merken" : L"Zulassen", true);
                 label(declinePhone, remember ? L"Nicht merken" : L"Ablehnen", true);
             } else {
-                text(share.status(), detailFormat.Get(), {454, 190, 630, 221}, palette::foreground);
-                text(L"Lokales Netz \u00B7 HTTP ohne Verschl\u00FCsselung", detailFormat.Get(),
-                     {454, 222, 630, 250}, palette::secondary);
+                text(share.status(), detailFormat.Get(), {454, 309, 630, 340}, palette::foreground);
+                text(L"Lokales Netz \u00B7 HTTPS", detailFormat.Get(),
+                     {454, 341, 630, 362}, palette::secondary);
                 text(L"Zielordner siehe System\nOrdner ggf. synchronisiert", detailFormat.Get(),
-                     {454, 251, 630, 282}, palette::secondary);
+                     {454, 368, 630, 399}, palette::secondary);
             }
         } else {
             text(share.error().empty() ? L"Die Freigabe ist beendet." : std::wstring_view(share.error()),
@@ -2522,6 +2529,7 @@ private:
                 if (clicked(finishPhone) || clicked(closePhone)) endPhoneShare();
                 else if (clicked(approvePhone)) phoneShare.decide(true);
                 else if (clicked(declinePhone)) phoneShare.decide(false);
+                else if (clicked(copyPhone) && phoneShare.active()) phoneShare.copyLink(hwnd);
                 redraw();
                 return true;
             }
@@ -3063,6 +3071,7 @@ private:
         case PhoneShare::receivedMessage: {
             const auto previousCount = shelf.entries().size();
             phoneShare.addReceived(shelf);
+            if (!phoneShare.active()) KillTimer(hwnd, phoneShareTimer);
             settings.refreshPhoneDevices();
             if (shelfOpen) {
                 if (shelf.entries().size() != previousCount && shelf.entries().size() > shelfSlots)
@@ -3271,6 +3280,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
         return 1;
     }
     if (mutexError == ERROR_ALREADY_EXISTS) return 0;
+    PhoneShare::cleanStaleKeys();
     ComApartment com;
     if (FAILED(com.result)) {
         MessageBoxW(nullptr, L"OLE initialization failed.", L"NotchDock",
