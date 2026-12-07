@@ -3,19 +3,190 @@
 
 #include "clipboard_budget.h"
 #include "clock_glyphs.h"
+#include "dock_recovery.h"
+#include "device_lifecycle.h"
 #include "lyrics.h"
+#include "lyrics_view.h"
+#include "notch_tabs.h"
 #include "phone_devices.h"
 #include "phone_security.h"
 #include "transfer_address.h"
 #include "phone_share.h"
 #include "transfer_filenames.h"
 #include "transfer_request.h"
+#include "work_area_layout.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <mutex>
 #include <numbers>
 #include <random>
+
+TEST_CASE("Every Notch tab first opens fully opaque and only an open-tab change fades") {
+    using namespace std::chrono_literals;
+    using notch_tabs::Tab;
+    const ui_motion::Clock::time_point start{};
+    for (const auto first : {Tab::Media, Tab::Shelf, Tab::Clipboard, Tab::Widgets, Tab::Controls, Tab::Launcher, Tab::Call}) {
+        notch_tabs::Transition state;
+        const auto second = first == Tab::Launcher ? Tab::Media : Tab::Launcher;
+        CHECK(state.update(false, Tab::Media, start) == 1.0f);
+        CHECK(state.update(false, first, start + 40ms) == 1.0f);
+        CHECK(state.update(true, first, start + 185ms) == 1.0f);
+        CHECK_FALSE(state.active(start + 185ms));
+        CHECK(state.update(true, second, start + 200ms) == doctest::Approx(0.55));
+        const auto part = state.update(true, second, start + 250ms);
+        CHECK(part > 0.55f);
+        CHECK(part < 1.0f);
+        CHECK(state.update(true, second, start + 305ms) == 1.0f);
+        CHECK_FALSE(state.active(start + 305ms));
+        CHECK(state.update(true, first, start + 310ms) == doctest::Approx(0.55));
+        CHECK(state.update(false, first, start + 320ms) == 1.0f);
+        CHECK_FALSE(state.active(start + 320ms));
+        CHECK(state.update(true, second, start + 500ms) == 1.0f);
+    }
+}
+
+TEST_CASE("Karaoke selects text ranges from playback time and respects reduced motion") {
+    constexpr Lyrics::Word words[]{{0, 1.0}, {4, 2.0}};
+    const auto before = lyrics_view::highlightWords(words, 8, 0.5, true);
+    CHECK_FALSE(before.current.has_value());
+    CHECK(before.upcoming == 0);
+    const auto during = lyrics_view::highlightWords(words, 8, 1.06, true);
+    REQUIRE(during.current.has_value());
+    CHECK(*during.current == 0);
+    CHECK(during.upcoming == 4);
+    CHECK(during.emphasis == doctest::Approx(0.5));
+    const auto reduced = lyrics_view::highlightWords(words, 8, 2.0, false);
+    REQUIRE(reduced.current.has_value());
+    CHECK(*reduced.current == 4);
+    CHECK(reduced.upcoming == 8);
+    CHECK(reduced.emphasis == 1.0f);
+}
+
+TEST_CASE("Lyrics wrap the focus without ellipsis and skip a partly visible neighbor") {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IDWriteFactory> factory;
+    REQUIRE(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(factory.GetAddressOf()))));
+    ComPtr<IDWriteTextFormat> format;
+    REQUIRE(SUCCEEDED(factory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"", format.GetAddressOf())));
+    const Lyrics::Line lines[]{{0, L"one two three four five six", {}}, {10, std::wstring(400, L'A'), {}}};
+    constexpr lyrics_view::Viewport view{0, 0, 95, 160};
+    lyrics_view::State state;
+    const auto frame = state.prepare(lines, {2, 20, 1, false, false, false}, view, *factory.Get(), *format.Get(), {});
+    REQUIRE(frame.rows.size() == 1);
+    const auto& row = frame.rows.front();
+    CHECK(row.focused);
+    CHECK(view.includes(row.y, row.height));
+    DWRITE_TEXT_METRICS metrics{};
+    REQUIRE(SUCCEEDED(row.layout->GetMetrics(&metrics)));
+    CHECK(metrics.lineCount > 1);
+    DWRITE_TRIMMING trimming{};
+    ComPtr<IDWriteInlineObject> sign;
+    REQUIRE(SUCCEEDED(row.layout->GetTrimming(&trimming, sign.GetAddressOf())));
+    CHECK(trimming.granularity == DWRITE_TRIMMING_GRANULARITY_NONE);
+    CHECK_FALSE(sign);
+}
+
+TEST_CASE("Camera frame waits separate a delivered sample, timeout and stop request") {
+    using namespace device_lifecycle;
+    std::mutex mutex;
+    std::unique_lock lock(mutex);
+    std::condition_variable_any signal;
+    std::stop_source stop;
+    const auto expired = std::chrono::steady_clock::now();
+    CHECK(waitFor(signal, lock, stop.get_token(), expired, [] { return true; }) == Wait::Ready);
+    CHECK(waitFor(signal, lock, stop.get_token(), expired, [] { return false; }) == Wait::TimedOut);
+    stop.request_stop();
+    CHECK(waitFor(signal, lock, stop.get_token(), expired, [] { return false; }) == Wait::Cancelled);
+    CHECK(waitFor(signal, lock, stop.get_token(), expired, [] { return true; }) == Wait::Cancelled);
+}
+
+TEST_CASE("Recorder keeps partial frames after device loss or failed finalization") {
+    using namespace device_lifecycle;
+    CHECK(recordingResult(true, false, false) == Recording::Incomplete);
+    CHECK(recordingResult(true, false, true) == Recording::Incomplete);
+    CHECK(recordingResult(true, true, true) == Recording::Saved);
+    CHECK(recordingResult(false, false, true) == Recording::Cancelled);
+    CHECK(recordingResult(false, false, false) == Recording::Failed);
+}
+
+TEST_CASE("Expanded Notch and QR completion action fit a small monitor at 100 to 200 percent") {
+    using namespace work_area_layout;
+    for (double dpiScale : {1.0, 1.5, 2.0}) {
+        const RECT work{-1366, 24, 0, 728};
+        const LONG margin = pixels(8, dpiScale);
+        for (const LONG top : {0L, margin}) {
+            const auto available = inset(work, margin, top);
+            const double scale = fitScale(available, 688, 428, dpiScale);
+            const auto bounds = place(available, {pixels(688, scale), pixels(428, scale)},
+                                      pixels(228, scale), false);
+            CHECK(bounds.left >= work.left + margin);
+            CHECK(bounds.top == work.top + top);
+            CHECK(bounds.right <= work.right - margin);
+            CHECK(bounds.bottom <= work.bottom - margin);
+            CHECK(pixels(410, scale) < bounds.bottom - bounds.top);
+            CHECK(pixels(671, scale) < bounds.right - bounds.left);
+            if (dpiScale < 2) CHECK(scale == dpiScale);
+            else CHECK(scale < dpiScale);
+        }
+    }
+}
+
+TEST_CASE("Settings stay centered with controls and glass shadow inside the work area") {
+    using namespace work_area_layout;
+    for (const RECT work : {RECT{0, 0, 1366, 728}, RECT{100, -500, 900, 0}}) {
+        for (double dpiScale : {1.0, 1.5, 2.0}) {
+            const LONG margin = pixels(8, dpiScale) + 1;
+            const auto available = inset(work, margin, margin);
+            const double scale = fitScale(available, 662 + 16, 439 + 16, dpiScale);
+            const LONG shadow = pixels(8, scale);
+            const auto bounds = place(available, {pixels(662, scale) + 2 * shadow,
+                                                  pixels(439, scale) + 2 * shadow});
+            CHECK(bounds.left >= work.left + margin - 1);
+            CHECK(bounds.right <= work.right - margin + 1);
+            CHECK(bounds.top >= work.top + margin - 1);
+            CHECK(bounds.bottom <= work.bottom - margin + 1);
+            CHECK(std::abs((bounds.left + bounds.right) - (work.left + work.right)) <= 1);
+            CHECK(std::abs((bounds.top + bounds.bottom) - (work.top + work.bottom)) <= 1);
+        }
+    }
+}
+
+TEST_CASE("Taskbar recovery uses the current Explorer window independently from prior settings") {
+    const auto replacement = reinterpret_cast<HWND>(static_cast<UINT_PTR>(2));
+    CHECK(dock_recovery::taskbarToShow(true, replacement) == replacement);
+    CHECK(dock_recovery::taskbarToShow(false, replacement) == nullptr);
+    CHECK(dock_recovery::taskbarToShow(true, nullptr) == nullptr);
+    CHECK(dock_recovery::restoreAutoHide(true, 0, ABS_AUTOHIDE));
+    CHECK_FALSE(dock_recovery::restoreAutoHide(false, 0, ABS_AUTOHIDE));
+    CHECK_FALSE(dock_recovery::restoreAutoHide(true, ABS_AUTOHIDE, ABS_AUTOHIDE));
+    CHECK_FALSE(dock_recovery::restoreAutoHide(true, 0, 0));
+}
+
+TEST_CASE("Work-area recovery requires the same primary display and a still-owned work area") {
+    const dock_recovery::WorkArea saved{
+        {0, 0, 1920, 1080}, {0, 0, 1920, 1040}, {0, 0, 1920, 1080}, L"DISPLAY1"};
+    MONITORINFOEXW current{};
+    current.rcMonitor = saved.monitor;
+    current.rcWork = saved.extended;
+    current.dwFlags = MONITORINFOF_PRIMARY;
+    wcscpy_s(current.szDevice, L"DISPLAY1");
+    CHECK(dock_recovery::restoreWorkArea(saved, current));
+    current.rcWork.bottom = 1060;
+    CHECK_FALSE(dock_recovery::restoreWorkArea(saved, current));
+    current.rcWork = saved.extended;
+    current.rcMonitor.right = 2560;
+    CHECK_FALSE(dock_recovery::restoreWorkArea(saved, current));
+    current.rcMonitor = saved.monitor;
+    wcscpy_s(current.szDevice, L"DISPLAY2");
+    CHECK_FALSE(dock_recovery::restoreWorkArea(saved, current));
+    wcscpy_s(current.szDevice, L"DISPLAY1");
+    current.dwFlags = 0;
+    CHECK_FALSE(dock_recovery::restoreWorkArea(saved, current));
+}
 
 TEST_CASE("Phone policy requires one-session consent on unknown and public networks") {
     using namespace phone_security;

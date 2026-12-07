@@ -1,4 +1,5 @@
 #include "transfer_tls.h"
+#include "phone_web.h"
 #include "transfer_request.h"
 
 #include <doctest/doctest.h>
@@ -217,6 +218,19 @@ TEST_CASE("Transfer certificate has an IPv4 SAN, one-day lifetime and a non-expo
     CHECK(cert.fingerprint().size() == 14);
     constexpr unsigned char sample[]{0xab, 0x12, 0xcd, 0x34, 0xef, 0x56};
     CHECK(transfer_tls::shortFingerprint(sample) == L"AB12 CD34 EF56");
+}
+
+TEST_CASE("Both pairing forms show how to compare the certificate before the PIN field") {
+    for (unsigned digits : {6u, 8u}) {
+        const auto form = phone_web::pairingForm(digits);
+        const auto guidance = form.find("ersten 12 Hex-Zeichen");
+        const auto pin = form.find("<input id=pin");
+        REQUIRE(guidance != std::string::npos);
+        REQUIRE(pin != std::string::npos);
+        CHECK(guidance < pin);
+        CHECK(form.find("SHA-256-Fingerabdrucks") < pin);
+        CHECK(form.find("maxlength=" + std::to_string(digits), pin) != std::string::npos);
+    }
 }
 
 TEST_CASE("Schannel decrypts partial records and streams 100 MiB without a full buffer") {

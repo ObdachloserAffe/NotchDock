@@ -1,5 +1,6 @@
 #include "recorder.h"
 #include "diagnostics.h"
+#include "device_lifecycle.h"
 
 #include <mfapi.h>
 #include <mfidl.h>
@@ -16,6 +17,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+using device_lifecycle::Recording;
 constexpr UINT32 framesPerSecond = 60;
 constexpr auto frameInterval = std::chrono::nanoseconds(1000000000 / framesPerSecond);
 
@@ -157,9 +159,9 @@ HRESULT writeFrame(IMFSinkWriter* writer, DWORD stream, const void* pixels, DWOR
     return status;
 }
 
-template <typename Frame, typename Started>
-bool writeVideo(const std::wstring& path, UINT32 width, UINT32 height, std::stop_token stop,
-                Frame grab, Started started) {
+template <typename Frame, typename Started, typename Saving>
+Recording writeVideo(const std::wstring& path, UINT32 width, UINT32 height, std::stop_token stop,
+                     Frame grab, Started started, Saving saving) {
     ComPtr<IMFSinkWriter> writer;
     ComPtr<IMFMediaType> encoded, raw;
     DWORD stream{};
@@ -173,12 +175,12 @@ bool writeVideo(const std::wstring& path, UINT32 width, UINT32 height, std::stop
     if (SUCCEEDED(status)) status = raw->SetUINT32(MF_MT_DEFAULT_STRIDE, width * 4);
     if (SUCCEEDED(status)) status = writer->SetInputMediaType(stream, raw.Get(), nullptr);
     if (SUCCEEDED(status)) status = writer->BeginWriting();
-    if (FAILED(status)) return false;
+    if (FAILED(status)) return Recording::Failed;
     const FramePacer pacer;
     const auto start = Clock::now();
     auto next = start;
     bool wrote = false;
-    while (!stop.stop_requested() || !wrote) {
+    while (!stop.stop_requested()) {
         const auto* pixels = grab();
         if (!pixels) { status = E_FAIL; break; }
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
@@ -192,22 +194,29 @@ bool writeVideo(const std::wstring& path, UINT32 width, UINT32 height, std::stop
         if (now - next >= frameInterval) next = now;
         if (!stop.stop_requested()) pacer.wait(next);
     }
+    if (!wrote) return device_lifecycle::recordingResult(false, false, stop.stop_requested());
+    saving();
+    diagnostics::log(diagnostics::Event::RecorderFinalizeStart, diagnostics::Domain::Internal, 0);
+    const auto finalizeStart = Clock::now();
     const auto finalized = writer->Finalize();
-    return wrote && SUCCEEDED(status) && SUCCEEDED(finalized);
+    diagnostics::elapsed(diagnostics::Event::RecorderFinalize, diagnostics::Domain::HResult,
+                         static_cast<DWORD>(finalized), finalizeStart, device_lifecycle::shutdownWarning);
+    return device_lifecycle::recordingResult(wrote, SUCCEEDED(status) && SUCCEEDED(finalized), stop.stop_requested());
 }
 
-bool record(const std::wstring& path, RECT source, std::stop_token stop, auto started) {
+Recording record(const std::wstring& path, RECT source, std::stop_token stop, auto started, auto saving) {
+    if (stop.stop_requested()) return Recording::Cancelled;
     const int width = source.right - source.left;
     const int height = source.bottom - source.top;
-    if (width < 2 || height < 2) return false;
+    if (width < 2 || height < 2) return Recording::Failed;
     const double scale = std::min({1.0, 1920.0 / width, 1080.0 / height});
     const auto videoWidth = std::max(2u, static_cast<UINT32>(width * scale) & ~1u);
     const auto videoHeight = std::max(2u, static_cast<UINT32>(height * scale) & ~1u);
     CaptureBuffer screen;
-    if (!screen.open(videoWidth, videoHeight)) return false;
+    if (!screen.open(videoWidth, videoHeight)) return Recording::Failed;
     return writeVideo(path, videoWidth, videoHeight, stop, [&]() -> const void* {
         return screen.grab(source, videoWidth, videoHeight) ? screen.pixels : nullptr;
-    }, started);
+    }, started, saving);
 }
 }
 
@@ -215,7 +224,8 @@ ScreenRecorder::~ScreenRecorder() { shutdown(); }
 
 void ScreenRecorder::start(HWND window, UINT message, RECT monitor) {
     const auto current = status();
-    if (current == Status::Starting || current == Status::Recording || current == Status::Saving) return;
+    if (current == Status::Starting || current == Status::Recording ||
+        current == Status::Saving || current == Status::SlowSaving) return;
     if (worker.joinable()) worker.join();
     output = recordingPath();
     if (output.empty()) {
@@ -225,27 +235,43 @@ void ScreenRecorder::start(HWND window, UINT message, RECT monitor) {
     }
     phase = Status::Starting;
     try {
-        worker = std::jthread([this, window, message, monitor](std::stop_token stop) {
+        const auto partial = output.substr(0, output.size() - 4) + L".unfinished.mp4";
+        worker = std::jthread([this, window, message, monitor, partial](std::stop_token stop) {
             const auto apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            bool saved = false;
+            auto result = Recording::Failed;
             if (SUCCEEDED(apartment)) {
                 if (SUCCEEDED(MFStartup(MF_VERSION))) {
-                    saved = record(output, monitor, stop, [&] {
+                    result = record(partial, monitor, stop, [&] {
                         auto expected = Status::Starting;
                         phase.compare_exchange_strong(expected, Status::Recording);
                         PostMessageW(window, message, 0, 0);
+                    }, [&] {
+                        auto expected = Status::Recording;
+                        if (phase.compare_exchange_strong(expected, Status::Saving))
+                            PostMessageW(window, message, 0, 0);
                     });
                     MFShutdown();
                 }
                 CoUninitialize();
             }
-            if (!saved) {
+            if (result == Recording::Saved && !MoveFileW(partial.c_str(), output.c_str())) {
+                diagnostics::log(diagnostics::Event::RecorderFailure, diagnostics::Domain::Win32, GetLastError());
+                result = Recording::Incomplete;
+            }
+            if (result == Recording::Failed || result == Recording::Incomplete) {
                 diagnostics::log(diagnostics::Event::RecorderFailure,
                                  FAILED(apartment) ? diagnostics::Domain::HResult : diagnostics::Domain::Internal,
-                                 FAILED(apartment) ? static_cast<DWORD>(apartment) : 2);
-                DeleteFileW(output.c_str());
+                                 FAILED(apartment) ? static_cast<DWORD>(apartment) :
+                                 result == Recording::Incomplete ? 4 : 2);
             }
-            phase = saved ? Status::Saved : Status::Failed;
+            if (result == Recording::Incomplete) {
+                phase = Status::Incomplete;
+            } else if (result == Recording::Saved) {
+                phase = Status::Saved;
+            } else {
+                DeleteFileW(partial.c_str());
+                phase = result == Recording::Cancelled ? Status::Idle : Status::Failed;
+            }
             PostMessageW(window, message, 0, 0);
         });
     } catch (...) {
@@ -264,9 +290,20 @@ void ScreenRecorder::stop() {
     }
 }
 
+void ScreenRecorder::noteSlowSave() {
+    auto expected = Status::Saving;
+    if (phase.compare_exchange_strong(expected, Status::SlowSaving))
+        diagnostics::log(diagnostics::Event::RecorderSaveDelay, diagnostics::Domain::Win32, WAIT_TIMEOUT);
+}
+
 void ScreenRecorder::shutdown() {
     if (worker.joinable()) {
-        worker.request_stop();
+        stop();
+        const auto start = Clock::now();
+        const auto waited = WaitForSingleObject(worker.native_handle(),
+            static_cast<DWORD>(std::chrono::milliseconds(device_lifecycle::shutdownWarning).count()));
+        diagnostics::elapsed(diagnostics::Event::RecorderShutdownWait, diagnostics::Domain::Win32,
+            waited == WAIT_FAILED ? GetLastError() : waited, start, device_lifecycle::shutdownWarning);
         worker.join();
     }
 }

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <array>
+#include <algorithm>
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
@@ -23,9 +24,13 @@ constexpr Context contexts[]{
     {"clipboard", "capture-worker"}, {"clipboard", "restore"}, {"controls", "enumerate-radios"},
     {"controls", "brightness-worker"}, {"camera", "capture"}, {"audio", "toggle-microphone"},
     {"recorder", "recording-failed"}, {"transfer", "http-request"}, {"transfer", "worker"},
-    {"transfer", "write-origin-marker"}, {"transfer", "key-cleanup"}
+    {"transfer", "write-origin-marker"}, {"transfer", "key-cleanup"},
+    {"recorder", "finalize-start"}, {"recorder", "finalize"}, {"recorder", "save-delay"}, {"recorder", "shutdown-wait"},
+    {"camera", "frame-wait"}, {"camera", "source-shutdown"}, {"camera", "shutdown-wait"},
+    {"transfer", "start"}, {"controls", "ddc-enumerate"}, {"controls", "ddc-read"},
+    {"controls", "ddc-write"}, {"controls", "ddc-release"}, {"controls", "ddc-shutdown-wait"}
 };
-static_assert(std::size(contexts) == static_cast<size_t>(Event::TransferKeyCleanup) + 1);
+static_assert(std::size(contexts) == static_cast<size_t>(Event::DdcShutdownWait) + 1);
 constexpr const char* domains[]{"win32", "hresult", "http", "internal"};
 
 struct Record {
@@ -33,6 +38,8 @@ struct Record {
     Event event{};
     Domain domain{};
     std::uint32_t code{};
+    std::int64_t elapsedMs{-1};
+    bool slow{};
 };
 
 std::filesystem::path directory() {
@@ -76,12 +83,16 @@ private:
                 const auto& context = contexts[static_cast<size_t>(record.event)];
                 const auto& t = record.time;
                 char line[256]{};
+                char timing[64]{};
+                if (record.elapsedMs >= 0)
+                    std::snprintf(timing, sizeof(timing), ",\"elapsed_ms\":%lld,\"slow\":%s",
+                        static_cast<long long>(record.elapsedMs), record.slow ? "true" : "false");
                 const int length = std::snprintf(line, sizeof(line),
                     "{\"utc\":\"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ\",\"module\":\"%s\","
-                    "\"event\":\"%s\",\"domain\":\"%s\",\"code\":%u,\"hex\":\"0x%08X\"}\r\n",
+                    "\"event\":\"%s\",\"domain\":\"%s\",\"code\":%u,\"hex\":\"0x%08X\"%s}\r\n",
                     unsigned(t.wYear), unsigned(t.wMonth), unsigned(t.wDay), unsigned(t.wHour),
                     unsigned(t.wMinute), unsigned(t.wSecond), unsigned(t.wMilliseconds), context.module,
-                    context.event, domains[static_cast<size_t>(record.domain)], record.code, record.code);
+                    context.event, domains[static_cast<size_t>(record.domain)], record.code, record.code, timing);
                 if (length <= 0 || length >= sizeof(line)) continue;
                 append(path, archive, line, static_cast<DWORD>(length));
             }
@@ -122,17 +133,24 @@ private:
 };
 }
 
-void log(Event event, Domain domain, std::uint32_t code) noexcept {
+static void enqueue(Record record) noexcept {
     try {
         static Writer writer;
-        Record record{};
         GetSystemTime(&record.time);
-        record.event = event;
-        record.domain = domain;
-        record.code = code;
         writer.enqueue(record);
     } catch (...) {
         OutputDebugStringW(L"NotchDock: diagnostic event could not be queued.\n");
     }
+}
+
+void log(Event event, Domain domain, std::uint32_t code) noexcept {
+    enqueue({{}, event, domain, code});
+}
+
+void elapsed(Event event, Domain domain, std::uint32_t code,
+             std::chrono::steady_clock::time_point start, std::chrono::milliseconds threshold) noexcept {
+    const auto duration = std::chrono::steady_clock::now() - start;
+    enqueue({{}, event, domain, code, std::chrono::duration_cast<std::chrono::milliseconds>(duration).count(),
+             duration >= threshold});
 }
 }

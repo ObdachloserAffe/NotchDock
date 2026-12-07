@@ -20,7 +20,12 @@ public:
     bool active() const { return state != nullptr; }
     const Qr& code() const { return qr; }
     const std::wstring& error() const { return failure; }
-    std::wstring status() const;
+    struct DisplayStatus {
+        enum class Kind { Idle, Pin, Connected, Locked, Error };
+        Kind kind;
+        std::wstring text;
+    };
+    DisplayStatus displayStatus() const;
     std::wstring_view fingerprint() const;
     bool copyLink(HWND owner) const;
     static void cleanStaleKeys();

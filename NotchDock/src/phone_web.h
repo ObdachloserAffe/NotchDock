@@ -1,8 +1,20 @@
 #pragma once
 
+#include <string>
 #include <string_view>
 
 namespace phone_web {
+inline std::string pairingForm(unsigned pinDigits) {
+    const auto digits = std::to_string(pinDigits);
+    return "<section class=card><h2>Browser koppeln</h2>"
+        "<p class=muted>Zertifikat pr&uuml;fen, bevor du den Code eingibst: Vergleiche die ersten 12 Hex-Zeichen "
+        "des SHA-256-Fingerabdrucks in den Browser-Zertifikatdetails mit der Notch. "
+        "Leerzeichen und Doppelpunkte ignorieren. Bei Abweichung oder fehlenden Details abbrechen.</p>"
+        "<form><label for=pin>Kopplungscode aus NotchDock</label>"
+        "<input id=pin class=pin inputmode=numeric autocomplete=off "
+        "pattern='[0-9]{" + digits + "}' maxlength=" + digits + " required> <button>Koppeln</button>";
+}
+
 inline constexpr std::string_view pageStart = R"HTML(<!doctype html>
 <html lang="de"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">

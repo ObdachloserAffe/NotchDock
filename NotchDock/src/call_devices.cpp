@@ -1,5 +1,6 @@
 #include "call_devices.h"
 #include "diagnostics.h"
+#include "device_lifecycle.h"
 
 #include <audioclient.h>
 #include <endpointvolume.h>
@@ -134,8 +135,15 @@ public:
     IFACEMETHODIMP OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
 
     std::optional<Packet> take(std::stop_token stop) {
+        const auto start = Clock::now();
         std::unique_lock lock(mutex);
-        if (!ready.wait(lock, stop, [&] { return packet.has_value(); })) return std::nullopt;
+        const auto result = device_lifecycle::waitFor(ready, lock, stop,
+            start + device_lifecycle::cameraFrameTimeout, [&] { return packet.has_value(); });
+        if (result == device_lifecycle::Wait::TimedOut) {
+            diagnostics::elapsed(diagnostics::Event::CameraFrameWait, diagnostics::Domain::Win32,
+                WAIT_TIMEOUT, start, device_lifecycle::cameraFrameTimeout);
+        }
+        if (result != device_lifecycle::Wait::Ready) return std::nullopt;
         return std::exchange(packet, std::nullopt);
     }
 
@@ -286,14 +294,22 @@ struct CallDevices::State {
         ComPtr<IMFAttributes> device, config;
         struct CameraSource {
             ComPtr<IMFMediaSource> source;
-            ~CameraSource() { if (source) source->Shutdown(); }
+            ComPtr<IMFSourceReader> reader;
+            ~CameraSource() {
+                if (!source) return;
+                const auto start = Clock::now();
+                reader.Reset();
+                const auto result = source->Shutdown();
+                diagnostics::elapsed(diagnostics::Event::CameraShutdown, diagnostics::Domain::HResult,
+                                     static_cast<DWORD>(result), start, device_lifecycle::shutdownWarning);
+            }
         } cameraSource;
         if (FAILED(MFCreateAttributes(device.GetAddressOf(), 2)) ||
             FAILED(device->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)) ||
             FAILED(device->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, id.c_str())) ||
             FAILED(MFCreateDeviceSource(device.Get(), cameraSource.source.GetAddressOf()))) return false;
         if (stop.stop_requested()) return true;
-        ComPtr<IMFSourceReader> reader;
+        auto& reader = cameraSource.reader;
         ComPtr<IMFMediaType> format;
         const auto events = Microsoft::WRL::Make<CameraReaderEvents>();
         constexpr DWORD capture = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
@@ -311,9 +327,20 @@ struct CallDevices::State {
         LONG stride = static_cast<LONG>(MFGetAttributeUINT32(format.Get(), MF_MT_DEFAULT_STRIDE, width * 4));
         auto next = Clock::now();
         while (!stop.stop_requested()) {
-            if (FAILED(reader->ReadSample(capture, 0, nullptr, nullptr, nullptr, nullptr))) break;
+            const auto request = reader->ReadSample(capture, 0, nullptr, nullptr, nullptr, nullptr);
+            if (FAILED(request)) {
+                diagnostics::log(diagnostics::Event::CameraCapture, diagnostics::Domain::HResult,
+                                 static_cast<DWORD>(request));
+                break;
+            }
             const auto packet = events->take(stop);
-            if (!packet || FAILED(packet->status) || (packet->flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+            if (!packet) break;
+            if (FAILED(packet->status)) {
+                diagnostics::log(diagnostics::Event::CameraCapture, diagnostics::Domain::HResult,
+                                 static_cast<DWORD>(packet->status));
+                break;
+            }
+            if (packet->flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
             if (packet->flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
                 if (FAILED(reader->GetCurrentMediaType(capture, format.ReleaseAndGetAddressOf())) ||
                     FAILED(MFGetAttributeSize(format.Get(), MF_MT_FRAME_SIZE, &width, &height))) break;
@@ -335,6 +362,11 @@ CallDevices::~CallDevices() {
     close();
     if (state->cameraWorker.joinable()) {
         state->cameraWorker.request_stop();
+        const auto start = Clock::now();
+        const auto waited = WaitForSingleObject(state->cameraWorker.native_handle(),
+            static_cast<DWORD>(std::chrono::milliseconds(device_lifecycle::shutdownWarning).count()));
+        diagnostics::elapsed(diagnostics::Event::CameraShutdownWait, diagnostics::Domain::Win32,
+            waited == WAIT_FAILED ? GetLastError() : waited, start, device_lifecycle::shutdownWarning);
         state->cameraWorker.join();
     }
     if (state->mediaFoundation) MFShutdown();

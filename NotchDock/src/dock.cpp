@@ -5,6 +5,7 @@
 #include <iphlpapi.h>
 
 #include "dock.h"
+#include "dock_recovery.h"
 #include "diagnostics.h"
 #include "palette.h"
 #include "settings.h"
@@ -116,20 +117,22 @@ bool isStoreWindow(HWND window, std::wstring_view title) {
     return result == ERROR_SUCCESS && std::wstring_view(family) == storeFamily;
 }
 
-void showNativeTaskbar(HWND expected) {
-    if (expected && expected == FindWindowW(nativeTaskbarClass, nullptr)) {
-        ShowWindowAsync(expected, SW_SHOWNOACTIVATE);
-    }
+void showNativeTaskbar(bool tookOver) {
+    if (const auto current = dock_recovery::taskbarToShow(tookOver, FindWindowW(nativeTaskbarClass, nullptr)))
+        ShowWindowAsync(current, SW_SHOWNOACTIVATE);
 }
 
-void restoreWorkArea(RECT original, const RECT& extended) {
-    if (EqualRect(&original, &extended)) return;
-    const POINT point{extended.left, extended.top};
-    MONITORINFO info{sizeof(info)};
-    if (GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONULL), &info) &&
-        EqualRect(&info.rcWork, &extended)) {
-        SystemParametersInfoW(SPI_SETWORKAREA, 0, &original, SPIF_SENDCHANGE);
-    }
+MONITORINFOEXW recoveryMonitor(const dock_recovery::WorkArea& saved) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    const POINT point{saved.monitor.left, saved.monitor.top};
+    GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONULL), reinterpret_cast<MONITORINFO*>(&info));
+    return info;
+}
+
+void restoreWorkArea(dock_recovery::WorkArea saved) {
+    if (dock_recovery::restoreWorkArea(saved, recoveryMonitor(saved)))
+        SystemParametersInfoW(SPI_SETWORKAREA, 0, &saved.original, SPIF_SENDCHANGE);
 }
 
 void setTrayState(HWND taskbar, LPARAM state) {
@@ -143,6 +146,12 @@ void setTrayState(HWND taskbar, LPARAM state) {
 LPARAM trayState() {
     APPBARDATA data{sizeof(data)};
     return static_cast<LPARAM>(SHAppBarMessage(ABM_GETSTATE, &data));
+}
+
+void restoreAutoHide(bool armed, LPARAM original) {
+    const auto current = trayState();
+    if (dock_recovery::restoreAutoHide(armed, original, current))
+        setTrayState(FindWindowW(nativeTaskbarClass, nullptr), current & ~static_cast<LPARAM>(ABS_AUTOHIDE));
 }
 
 int iconWidth(HICON icon) {
@@ -281,9 +290,9 @@ struct Dock::State {
     }
     std::optional<Button> pressed;
     RECT bounds{};
-    RECT originalWorkArea{};
-    RECT extendedWorkArea{};
-    bool workAreaExtended{};
+    dock_recovery::WorkArea workArea;
+    UINT taskbarCreated{};
+    bool managingNative{};
     LPARAM originalTrayState{};
     HANDLE workAreaRecovery{};
     wchar_t time[64]{};
@@ -617,13 +626,20 @@ struct Dock::State {
     }
 
     void refresh() {
-        if (nativeTaskbar) {
+        if (managingNative) {
             const HWND currentBar = FindWindowW(nativeTaskbarClass, nullptr);
-            if (currentBar == nativeTaskbar && IsWindowVisible(currentBar)) {
-                ShowWindowAsync(currentBar, SW_HIDE);
-            } else if (currentBar && currentBar != nativeTaskbar) {
-                restoreNativeTaskbar();
-                hideNativeTaskbar();
+            if (currentBar) {
+                if (restored && (currentBar != nativeTaskbar ||
+                    (workArea.device[0] && !dock_recovery::sameMonitor(workArea, recoveryMonitor(workArea)))))
+                    restoreNativeTaskbar();
+                if (!restored) {
+                    if (!hideNativeTaskbar()) {
+                        diagnostics::log(diagnostics::Event::DockRecovery, diagnostics::Domain::Win32, GetLastError());
+                        managingNative = false;
+                    }
+                } else if (IsWindowVisible(currentBar)) {
+                    ShowWindowAsync(currentBar, SW_HIDE);
+                }
             }
         }
         auto previous = std::move(apps);
@@ -689,14 +705,17 @@ struct Dock::State {
         const HWND bar = FindWindowW(nativeTaskbarClass, nullptr);
         if (!bar) return true;
         originalTrayState = trayState();
-        MONITORINFO monitor{sizeof(monitor)};
+        MONITORINFOEXW monitor{};
+        monitor.cbSize = sizeof(monitor);
         RECT tray{};
-        originalWorkArea = extendedWorkArea = {};
-        if (GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONULL), &monitor) &&
-            GetWindowRect(bar, &tray)) {
-            originalWorkArea = extendedWorkArea = monitor.rcWork;
+        workArea = {};
+        if (GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONULL), reinterpret_cast<MONITORINFO*>(&monitor)) &&
+            (monitor.dwFlags & MONITORINFOF_PRIMARY) && GetWindowRect(bar, &tray)) {
+            workArea.monitor = monitor.rcMonitor;
+            workArea.original = workArea.extended = monitor.rcWork;
+            wcscpy_s(workArea.device, monitor.szDevice);
             if (tray.bottom >= monitor.rcMonitor.bottom && tray.top == monitor.rcWork.bottom)
-                extendedWorkArea.bottom = monitor.rcMonitor.bottom;
+                workArea.extended.bottom = monitor.rcMonitor.bottom;
         }
         SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
         using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
@@ -716,10 +735,9 @@ struct Dock::State {
         command += L"\" --recover-taskbar ";
         command += std::to_wstring(reinterpret_cast<UINT_PTR>(parent.get())) + L" ";
         command += std::to_wstring(reinterpret_cast<UINT_PTR>(event.get())) + L" ";
-        command += std::to_wstring(reinterpret_cast<UINT_PTR>(bar));
-        for (LONG edge : {originalWorkArea.left, originalWorkArea.top, originalWorkArea.right,
-                          originalWorkArea.bottom, extendedWorkArea.bottom}) {
-            command += L" " + std::to_wstring(edge);
+        command += workArea.device[0] ? workArea.device : L"-";
+        for (const auto& rect : {workArea.monitor, workArea.original, workArea.extended}) {
+            for (LONG edge : {rect.left, rect.top, rect.right, rect.bottom}) command += L" " + std::to_wstring(edge);
         }
         command += L" " + std::to_wstring(originalTrayState);
         command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(areaEvent.get()));
@@ -763,40 +781,40 @@ struct Dock::State {
     }
 
     void syncWorkArea() {
+        if (!restored) return;
+        const bool armed = WaitForSingleObject(workAreaRecovery, 0) == WAIT_OBJECT_0;
         if (!appearance.maximizeBehindDock) {
-            if (workAreaExtended) {
-                restoreWorkArea(originalWorkArea, extendedWorkArea);
-                setTrayState(nativeTaskbar, originalTrayState);
+            if (armed) {
+                restoreWorkArea(workArea);
+                restoreAutoHide(true, originalTrayState);
                 ShowWindowAsync(nativeTaskbar, SW_HIDE);
                 ResetEvent(workAreaRecovery);
             }
-            workAreaExtended = false;
-        } else if (restored && !workAreaExtended && !EqualRect(&originalWorkArea, &extendedWorkArea)) {
-            const POINT point{originalWorkArea.left, originalWorkArea.top};
-            MONITORINFO monitor{sizeof(monitor)};
-            if (GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONULL), &monitor) &&
-                EqualRect(&monitor.rcWork, &originalWorkArea) && extendedWorkArea.bottom == monitor.rcMonitor.bottom) {
-                SetEvent(workAreaRecovery);
+        } else if (!armed && !EqualRect(&workArea.original, &workArea.extended)) {
+            const auto monitor = recoveryMonitor(workArea);
+            if (dock_recovery::sameMonitor(workArea, monitor) && EqualRect(&monitor.rcWork, &workArea.original) &&
+                nativeTaskbar == FindWindowW(nativeTaskbarClass, nullptr) && trayState() == originalTrayState &&
+                SetEvent(workAreaRecovery)) {
                 setTrayState(nativeTaskbar, originalTrayState | ABS_AUTOHIDE);
-                workAreaExtended = (trayState() & ABS_AUTOHIDE) != 0;
-                if (workAreaExtended) {
-                    ShowWindowAsync(nativeTaskbar, SW_HIDE);
-                    SystemParametersInfoW(SPI_SETWORKAREA, 0, &extendedWorkArea, SPIF_SENDCHANGE);
-                } else {
+                if (!(trayState() & ABS_AUTOHIDE) ||
+                    !SystemParametersInfoW(SPI_SETWORKAREA, 0, &workArea.extended, SPIF_SENDCHANGE)) {
+                    restoreAutoHide(true, originalTrayState);
                     ResetEvent(workAreaRecovery);
                 }
+                ShowWindowAsync(nativeTaskbar, SW_HIDE);
             }
         }
     }
 
     void restoreNativeTaskbar() {
-        if (workAreaExtended) {
-            restoreWorkArea(originalWorkArea, extendedWorkArea);
-            setTrayState(nativeTaskbar, originalTrayState);
+        const bool armed = workAreaRecovery && WaitForSingleObject(workAreaRecovery, 0) == WAIT_OBJECT_0;
+        if (armed) {
+            restoreWorkArea(workArea);
+            restoreAutoHide(true, originalTrayState);
         }
-        workAreaExtended = false;
         if (const auto event = std::exchange(workAreaRecovery, nullptr)) CloseHandle(event);
-        showNativeTaskbar(std::exchange(nativeTaskbar, nullptr));
+        nativeTaskbar = nullptr;
+        showNativeTaskbar(restored != nullptr);
         if (const auto event = std::exchange(restored, nullptr)) {
             SetEvent(event);
             CloseHandle(event);
@@ -1767,12 +1785,12 @@ struct Dock::State {
             return 0;
         }
         case WM_DESTROY:
+            restoreNativeTaskbar();
             closePreview();
             liveGlass.sync(window, false);
             dismissMenu();
             if (interfaceEvents) CancelMibChangeNotify2(interfaceEvents);
             if (routeEvents) CancelMibChangeNotify2(routeEvents);
-            restoreNativeTaskbar();
             if (listening == this) listening = nullptr;
             for (const auto hook : hooks) if (hook) UnhookWinEvent(hook);
             KillTimer(window, clockTimer);
@@ -1782,7 +1800,12 @@ struct Dock::State {
             window = nullptr;
             return DefWindowProcW(saved, message, wp, lp);
         }
-        default: return DefWindowProcW(window, message, wp, lp);
+        default:
+            if (taskbarCreated && message == taskbarCreated) {
+                queueRefresh();
+                return 0;
+            }
+            return DefWindowProcW(window, message, wp, lp);
         }
     }
 
@@ -1849,6 +1872,8 @@ bool Dock::open(HINSTANCE instance, HWND owner, Media& media) {
         SetLastError(error);
         return false;
     }
+    state->taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    state->managingNative = true;
     state->layout();
     ShowWindow(state->window, SW_SHOWNOACTIVATE);
     return true;
@@ -1857,14 +1882,17 @@ bool Dock::open(HINSTANCE instance, HWND owner, Media& media) {
 bool Dock::runRecovery(const wchar_t* commandLine) {
     constexpr std::wstring_view prefix = L"--recover-taskbar ";
     if (!std::wstring_view(commandLine).starts_with(prefix)) return false;
-    unsigned long long parentValue{}, eventValue{}, barValue{};
-    RECT original{};
-    LONG extendedBottom{};
+    unsigned long long parentValue{}, eventValue{};
+    dock_recovery::WorkArea workArea;
     long long stateValue{};
     unsigned long long areaEventValue{}, readyValue{};
-    if (swscanf_s(commandLine + prefix.size(), L"%llu %llu %llu %ld %ld %ld %ld %ld %lld %llu %llu",
-                  &parentValue, &eventValue, &barValue, &original.left, &original.top,
-                  &original.right, &original.bottom, &extendedBottom, &stateValue, &areaEventValue, &readyValue) == 11) {
+    if (swscanf_s(commandLine + prefix.size(),
+                  L"%llu %llu %31ls %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %lld %llu %llu",
+                  &parentValue, &eventValue, workArea.device, static_cast<unsigned>(ARRAYSIZE(workArea.device)),
+                  &workArea.monitor.left, &workArea.monitor.top, &workArea.monitor.right, &workArea.monitor.bottom,
+                  &workArea.original.left, &workArea.original.top, &workArea.original.right, &workArea.original.bottom,
+                  &workArea.extended.left, &workArea.extended.top, &workArea.extended.right, &workArea.extended.bottom,
+                  &stateValue, &areaEventValue, &readyValue) == 18) {
         const HANDLE parent = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(parentValue));
         const HANDLE event = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(eventValue));
         const HANDLE areaEvent = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(areaEventValue));
@@ -1877,14 +1905,11 @@ bool Dock::runRecovery(const wchar_t* commandLine) {
             WaitForSingleObject(areaEvent, 0) != WAIT_TIMEOUT || !SetEvent(ready)) return true;
         CloseHandle(ready);
         if (WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
-            RECT extended = original;
-            extended.bottom = extendedBottom;
-            const HWND bar = reinterpret_cast<HWND>(static_cast<UINT_PTR>(barValue));
             if (WaitForSingleObject(areaEvent, 0) == WAIT_OBJECT_0) {
-                restoreWorkArea(original, extended);
-                setTrayState(bar, static_cast<LPARAM>(stateValue));
+                restoreWorkArea(workArea);
+                restoreAutoHide(true, static_cast<LPARAM>(stateValue));
             }
-            showNativeTaskbar(bar);
+            showNativeTaskbar(true);
         }
         CloseHandle(event);
         CloseHandle(areaEvent);

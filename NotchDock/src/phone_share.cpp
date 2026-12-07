@@ -620,11 +620,7 @@ struct PhoneShare::State {
             body += authorized ? "<p class=muted>Verbunden mit deinem PC</p></header>" : "</header>";
             if (!authorized) {
                 const bool remembering = !strictMode && phone_devices::preferences().remember;
-                const auto digits = std::to_string(phone_security::limits(strictMode).digits);
-                body += "<section class=card><h2>Browser koppeln</h2>"
-                    "<form><label for=pin>Kopplungscode aus NotchDock</label>"
-                    "<input id=pin class=pin inputmode=numeric autocomplete=off "
-                    "pattern='[0-9]{" + digits + "}' maxlength=" + digits + " required> <button>Koppeln</button>";
+                body += phone_web::pairingForm(phone_security::limits(strictMode).digits);
                 if (remembering)
                     body += "<label class=check><input type=checkbox id=remember> Dieses Ger&auml;t merken</label>";
                 body += "</form>"
@@ -811,16 +807,17 @@ void PhoneShare::addReceived(FileShelf& shelf) {
         return done;
     });
 }
-std::wstring PhoneShare::status() const {
-    if (!state) return {};
-    if (state->markingFailed) return L"Datei ohne Herkunftsschutz verworfen.";
+PhoneShare::DisplayStatus PhoneShare::displayStatus() const {
+    using Kind = DisplayStatus::Kind;
+    if (!state) return {Kind::Idle, {}};
+    if (state->markingFailed) return {Kind::Error, L"Datei ohne Herkunftsschutz verworfen."};
     if (state->paired) {
         const int kind = state->connectedKind.load();
-        return kind < 0 ? L"Handy verbunden" :
-            std::wstring(phone_devices::name(static_cast<phone_devices::Kind>(kind))) + L" verbunden";
+        return {Kind::Connected, kind < 0 ? L"Handy verbunden" :
+            std::wstring(phone_devices::name(static_cast<phone_devices::Kind>(kind))) + L" verbunden"};
     }
-    if (state->pairingLocked) return L"Kopplung gesperrt";
-    return L"Kopplungscode " + state->shownPin;
+    if (state->pairingLocked) return {Kind::Locked, L"Kopplung gesperrt"};
+    return {Kind::Pin, state->shownPin};
 }
 
 PhoneShare::Approval PhoneShare::approval() const {

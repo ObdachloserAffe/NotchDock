@@ -1,5 +1,6 @@
 #include "controls.h"
 #include "diagnostics.h"
+#include "device_lifecycle.h"
 #include "display_brightness.h"
 
 #include <highlevelmonitorconfigurationapi.h>
@@ -101,6 +102,16 @@ struct Controls::Radios {
 };
 
 struct Controls::BrightnessWorker {
+    static DWORD ddc(diagnostics::Event event, auto operation) {
+        const auto start = std::chrono::steady_clock::now();
+        SetLastError(ERROR_SUCCESS);
+        const bool ok = operation() != FALSE;
+        const auto error = ok ? ERROR_SUCCESS : GetLastError();
+        const auto code = !ok && error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error;
+        diagnostics::elapsed(event, diagnostics::Domain::Win32, code, start, std::chrono::milliseconds(250));
+        return code;
+    }
+
     struct Device {
         DisplayBrightness internal;
         HANDLE physical{};
@@ -109,7 +120,8 @@ struct Controls::BrightnessWorker {
 
         ~Device() { close(); }
         void close() {
-            if (physical) DestroyPhysicalMonitor(std::exchange(physical, nullptr));
+            if (const auto handle = std::exchange(physical, nullptr))
+                ddc(diagnostics::Event::DdcRelease, [&] { return DestroyPhysicalMonitor(handle); });
             internal.close();
             level.reset();
         }
@@ -119,17 +131,20 @@ struct Controls::BrightnessWorker {
             level = internal.open(monitor);
             if (level) return;
             DWORD count{};
-            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &count) || !count) return;
+            if (ddc(diagnostics::Event::DdcEnumerate,
+                [&] { return GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &count); }) || !count) return;
             std::vector<PHYSICAL_MONITOR> monitors(count);
-            if (!GetPhysicalMonitorsFromHMONITOR(monitor, count, monitors.data())) return;
+            if (ddc(diagnostics::Event::DdcEnumerate,
+                [&] { return GetPhysicalMonitorsFromHMONITOR(monitor, count, monitors.data()); })) return;
             for (const auto& entry : monitors) {
                 DWORD current{};
-                if (!physical && GetMonitorBrightness(entry.hPhysicalMonitor, &minimum, &current, &maximum) &&
+                if (!physical && !ddc(diagnostics::Event::DdcRead,
+                    [&] { return GetMonitorBrightness(entry.hPhysicalMonitor, &minimum, &current, &maximum); }) &&
                     maximum > minimum) {
                     physical = entry.hPhysicalMonitor;
                     level = static_cast<float>(std::clamp(current, minimum, maximum) - minimum) /
                         static_cast<float>(maximum - minimum);
-                } else DestroyPhysicalMonitor(entry.hPhysicalMonitor);
+                } else ddc(diagnostics::Event::DdcRelease, [&] { return DestroyPhysicalMonitor(entry.hPhysicalMonitor); });
             }
         }
 
@@ -137,7 +152,10 @@ struct Controls::BrightnessWorker {
             if (!level) return;
             if (physical) {
                 const auto hardwareValue = minimum + static_cast<DWORD>(std::lround(value * (maximum - minimum)));
-                if (SetMonitorBrightness(physical, hardwareValue)) level = value;
+                const auto error = ddc(diagnostics::Event::DdcWrite,
+                    [&] { return SetMonitorBrightness(physical, hardwareValue); });
+                if (!error) level = value;
+                else if (error == ERROR_INVALID_HANDLE || error == ERROR_DEVICE_NOT_CONNECTED) close();
             } else if (internal.set(value)) level = value;
         }
     };
@@ -154,6 +172,15 @@ struct Controls::BrightnessWorker {
     std::jthread thread;
 
     BrightnessWorker() : thread([this](std::stop_token stop) { run(stop); }) {}
+    ~BrightnessWorker() {
+        thread.request_stop();
+        const auto start = std::chrono::steady_clock::now();
+        const auto waited = WaitForSingleObject(thread.native_handle(),
+            static_cast<DWORD>(std::chrono::milliseconds(device_lifecycle::shutdownWarning).count()));
+        diagnostics::elapsed(diagnostics::Event::DdcShutdownWait, diagnostics::Domain::Win32,
+            waited == WAIT_FAILED ? GetLastError() : waited, start, device_lifecycle::shutdownWarning);
+        thread.join();
+    }
 
     void run(std::stop_token stop) {
         const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);

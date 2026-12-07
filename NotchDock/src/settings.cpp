@@ -2,6 +2,7 @@
 #include "desktop_clock.h"
 #include "glass.h"
 #include "glass_backdrop.h"
+#include "work_area_layout.h"
 
 #include <windowsx.h>
 #include <shellapi.h>
@@ -263,36 +264,38 @@ std::wstring Settings::shortcutLabel(int action) const {
 }
 
 int Settings::px(int value) const {
-    const UINT dpi = GetDpiForWindow(window);
-    return MulDiv(value, dpi ? dpi : 96, 96);
+    return work_area_layout::pixels(value, layoutScale);
 }
 
-static RECT centeredSettingsBounds(UINT dpi) {
+RECT Settings::fittedBounds(UINT dpi) {
     MONITORINFO monitor{sizeof(monitor)};
     if (!GetMonitorInfoW(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY), &monitor)) return {};
-    const auto& work = monitor.rcWork;
-    const int w = MulDiv(width, dpi ? dpi : 96, 96);
-    const int h = MulDiv(height, dpi ? dpi : 96, 96);
-    const LONG x = work.left + (work.right - work.left - w) / 2;
-    const LONG y = work.top + (work.bottom - work.top - h) / 2;
-    return {x, y, x + w, y + h};
+    const double preferred = (dpi ? dpi : 96) / 96.0;
+    // Reserve a pixel for rounding the content and the two shadow margins separately.
+    const LONG margin = work_area_layout::pixels(8, preferred) + 1;
+    const RECT available = work_area_layout::inset(monitor.rcWork, margin, margin);
+    const int shadow = liveGlass->enabled() ? static_cast<int>(glass::settingsGlass.shadowRadius) : 0;
+    layoutScale = work_area_layout::fitScale(available, width + 2 * shadow, height + 2 * shadow, preferred);
+    const int padding = shadowPadding();
+    return work_area_layout::place(available, {px(width) + 2 * padding, px(height) + 2 * padding});
 }
 
 void Settings::centerWindow(UINT dpi) {
-    auto bounds = centeredSettingsBounds(dpi);
+    const auto bounds = fittedBounds(dpi);
     if (IsRectEmpty(&bounds)) return;
-    const int padding = shadowPadding(dpi);
-    InflateRect(&bounds, padding, padding);
     RECT current{};
     if (GetWindowRect(window, &current) && EqualRect(&bounds, &current)) return;
     const bool alreadyCentering = std::exchange(centering, true);
-    SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
-                 bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                     bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE)) {
+        shapeWindow();
+        InvalidateRect(window, nullptr, FALSE);
+    }
     centering = alreadyCentering;
 }
 
-int Settings::shadowPadding(UINT dpi) const {
-    return liveGlass->enabled() ? MulDiv(static_cast<int>(glass::settingsGlass.shadowRadius), dpi ? dpi : 96, 96) : 0;
+int Settings::shadowPadding() const {
+    return liveGlass->enabled() ? px(static_cast<int>(glass::settingsGlass.shadowRadius)) : 0;
 }
 
 void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
@@ -309,7 +312,7 @@ void Settings::open(HINSTANCE instance, HWND parent, UINT message) {
         if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
         owner = parent;
         changed = message;
-        const auto bounds = centeredSettingsBounds(GetDpiForWindow(owner));
+        const auto bounds = fittedBounds(GetDpiForWindow(owner));
         if (IsRectEmpty(&bounds)) return;
         const DWORD style = WS_EX_TOOLWINDOW | (values.surface == Appearance::Surface::Glass ? WS_EX_LAYERED : 0);
         window = CreateWindowExW(style, windowClass, L"NotchDock Einstellungen", WS_POPUP,
@@ -466,7 +469,7 @@ void Settings::activateSecurityControl(int index) {
 }
 
 void Settings::pick(int x, int y) {
-    const int padding = shadowPadding(GetDpiForWindow(window));
+    const int padding = shadowPadding();
     x -= padding;
     y -= padding;
     if (x < 0 || y < 0 || x >= px(width) || y >= px(height)) return;
@@ -609,7 +612,7 @@ void Settings::paint() {
     GetClientRect(window, &client);
     glass::Frame frame(client.right, client.bottom);
     const bool glassMode = (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
-    const int padding = shadowPadding(GetDpiForWindow(window));
+    const int padding = shadowPadding();
     const int paneWidth = client.right - 2 * padding;
     const int paneHeight = client.bottom - 2 * padding;
     bool presented = !glassMode;
@@ -974,7 +977,7 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_TIMER:
         if (wp == glass::WindowBackdrop::timer) {
-            liveGlass->tick(window, shadowPadding(GetDpiForWindow(window)));
+            liveGlass->tick(window, shadowPadding());
             return 0;
         }
         if (wp == openingTimer) {
@@ -993,7 +996,7 @@ LRESULT Settings::handle(UINT message, WPARAM wp, LPARAM lp) {
         if (section == 2 || section == phoneSection || section == securitySection) InvalidateRect(window, nullptr, FALSE);
         break;
     case WM_NCHITTEST: {
-        const int padding = shadowPadding(GetDpiForWindow(window));
+        const int padding = shadowPadding();
         if (!padding) return HTCLIENT;
         POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         RECT area{};

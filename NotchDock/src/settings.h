@@ -61,7 +61,8 @@ private:
     void activateSecurityControl(int index);
     void shapeWindow();
     void centerWindow(UINT dpi);
-    int shadowPadding(UINT dpi) const;
+    RECT fittedBounds(UINT dpi);
+    int shadowPadding() const;
     void save() const;
     int selected(int row) const;
     int px(int value) const;
@@ -86,6 +87,7 @@ private:
     HWND owner{};
     HWND previousForeground{};
     bool centering{};
+    double layoutScale{1.0};
     bool opening{};
     ui_motion::Clock::time_point openedAt{};
     UINT changed{};
