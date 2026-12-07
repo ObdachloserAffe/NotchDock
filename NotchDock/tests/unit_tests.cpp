@@ -20,20 +20,23 @@
 TEST_CASE("Phone policy requires one-session consent on unknown and public networks") {
     using namespace phone_security;
     Settings prefs{};
-    CHECK(decide(Network::Public, prefs) == Action::Ask);
-    CHECK(decide(Network::Unknown, prefs) == Action::Ask);
-    CHECK(decide(Network::Private, prefs) == Action::Normal);
-    CHECK(decide(Network::Domain, prefs) == Action::Normal);
-    CHECK(decide(Network::Public, prefs, true) == Action::Strict);
-    CHECK(decide(Network::Unknown, prefs, true) == Action::Strict);
-    CHECK(decide(Network::Public, prefs) == Action::Ask);
-    prefs.publicMode = PublicMode::Block;
-    CHECK(decide(Network::Public, prefs, true) == Action::Block);
-    prefs = {PublicMode::AllowStrict, StrictMode::Off, true};
-    CHECK(decide(Network::Public, prefs) == Action::Strict);
-    CHECK(decide(Network::Unknown, prefs) == Action::Ask);
-    prefs.strictMode = StrictMode::On;
-    CHECK(decide(Network::Private, prefs) == Action::Strict);
+    constexpr Action untrusted[][2]{{Action::Ask, Action::Strict}, {Action::Block, Action::Block},
+                                    {Action::Strict, Action::Strict}};
+    for (const auto network : {Network::Unknown, Network::Public, Network::Private, Network::Domain}) {
+        for (const auto mode : {PublicMode::Ask, PublicMode::Block, PublicMode::AllowStrict}) {
+            for (const bool permitted : {false, true}) {
+                CAPTURE(static_cast<int>(network));
+                CAPTURE(static_cast<int>(mode));
+                CAPTURE(permitted);
+                prefs.publicMode = mode;
+                const bool local = network == Network::Private || network == Network::Domain;
+                CHECK(decide(network, prefs, permitted) ==
+                      (local ? Action::Normal : untrusted[static_cast<int>(mode)][permitted]));
+            }
+        }
+    }
+    CHECK(decide(Network::Private, {PublicMode::Block, StrictMode::On}) == Action::Strict);
+    CHECK(decide(Network::Unknown, {PublicMode::AllowStrict, StrictMode::Off}) == Action::Strict);
     CHECK(changed(Network::Private, Network::Public));
     CHECK(changed(Network::Private, Network::Unknown));
     CHECK_FALSE(changed(Network::Private, Network::Private));
@@ -67,6 +70,22 @@ TEST_CASE("Phone uploads reject executable extensions and stream names") {
     CHECK(allowedFile(L"tool.exe", true));
     CHECK_FALSE(allowedFile(L"datei.txt:evil.exe", true));
     CHECK(transfer_filenames::uploadName("datei.txt%3Aevil.exe", true).empty());
+}
+
+TEST_CASE("Additional active Windows and Office file extensions are blocked") {
+    for (const std::wstring_view extension : {L"pif", L"scf", L"chm", L"wsc", L"wsh", L"xll", L"xlam",
+        L"dotm", L"potm", L"ppam", L"ppsm", L"sldm", L"msp", L"mst", L"inf", L"gadget",
+        L"application", L"appref-ms", L"diagcab", L"library-ms", L"search-ms",
+        L"searchconnector-ms", L"settingcontent-ms"}) {
+        const auto lower = std::wstring(L"file.") + std::wstring(extension);
+        auto upper = lower;
+        std::ranges::transform(upper, upper.begin(), [](wchar_t ch) {
+            return ch >= L'a' && ch <= L'z' ? static_cast<wchar_t>(ch - (L'a' - L'A')) : ch;
+        });
+        CHECK_FALSE(phone_security::allowedFile(lower, false));
+        CHECK_FALSE(phone_security::allowedFile(upper + L" . ", false));
+        CHECK(phone_security::allowedFile(upper + L" . ", true));
+    }
 }
 
 TEST_CASE("Deterministic phone HTTP mutations preserve parser and basename invariants") {

@@ -9,6 +9,7 @@
 #include <wincrypt.h>
 #include <ncrypt.h>
 #include <chrono>
+#include <array>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -17,6 +18,24 @@
 
 namespace transfer_tls {
 using Clock = std::chrono::steady_clock;
+inline constexpr auto handshakeTimeout = std::chrono::seconds(5);
+inline constexpr auto failureWindow = std::chrono::seconds(30);
+inline constexpr size_t failureLimit = 5, maxTrackedPeers = 128;
+enum class HandshakeResult { Accepted, Ignored, NonTls, MalformedHello, IdleTimeout };
+
+class HandshakeBudget {
+public:
+    bool allows(uint32_t peer, Clock::time_point now);
+    void record(uint32_t peer, Clock::time_point now, HandshakeResult result);
+private:
+    struct Peer {
+        uint32_t address;
+        std::array<Clock::time_point, failureLimit> failures{};
+        size_t count{};
+    };
+    void expire(Clock::time_point now);
+    std::vector<Peer> peers;
+};
 std::wstring shortFingerprint(std::span<const unsigned char> hash);
 void cleanStaleKeys();
 
@@ -49,16 +68,16 @@ public:
     ~Stream();
     Stream(const Stream&) = delete;
     Stream& operator=(const Stream&) = delete;
-    bool accept(CredHandle* credentials, std::chrono::milliseconds timeout = std::chrono::seconds(5),
-                std::string_view authority = {});
+    HandshakeResult accept(CredHandle* credentials, std::chrono::milliseconds timeout = handshakeTimeout,
+                           std::string_view authority = {});
     int read(std::span<char> buffer, Clock::time_point deadline);
     bool write(std::string_view bytes);
     void close();
     const SecPkgContext_CipherInfo& cipher() const { return negotiated; }
 
 private:
-    bool wait(bool writing, Clock::time_point limit) const;
-    bool receive(Clock::time_point limit);
+    bool wait(bool writing, Clock::time_point limit, bool* timedOut = nullptr) const;
+    bool receive(Clock::time_point limit, bool* timedOut = nullptr);
     bool sendRaw(std::string_view bytes, Clock::time_point limit);
     void retain(size_t extra);
     SOCKET socket;

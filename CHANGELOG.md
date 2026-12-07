@@ -4,6 +4,11 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ## [Unreleased]
 
+### Fixed
+
+- Unbekannte Netze verwenden dieselbe Transfer-Richtlinie wie öffentliche Netze. Abgelehnte Browser-Zertifikate belasten den Handshake-Zähler nicht. Zählbare Fehler laufen einzeln nach 30 Sekunden ab.
+- Die Upload-Sperrliste enthält weitere aktive Windows- und Office-Dateitypen.
+
 ## [0.1.4.0] - 2026-12-04
 
 ### Changed

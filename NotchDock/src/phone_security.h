@@ -15,8 +15,7 @@ struct Settings {
     bool allTypes{};
 };
 constexpr Action decide(Network network, Settings settings, bool oneSessionPermission = false) {
-    if (network == Network::Unknown) return oneSessionPermission ? Action::Strict : Action::Ask;
-    if (network == Network::Public) {
+    if (network == Network::Unknown || network == Network::Public) {
         if (settings.publicMode == PublicMode::Block) return Action::Block;
         return oneSessionPermission || settings.publicMode == PublicMode::AllowStrict ? Action::Strict : Action::Ask;
     }
@@ -55,7 +54,10 @@ constexpr bool allowedFile(std::wstring_view name, bool allowAll) {
         L".exe", L".dll", L".msi", L".bat", L".cmd", L".ps1", L".psm1", L".vbs", L".vbe",
         L".js", L".jse", L".wsf", L".hta", L".scr", L".lnk", L".url", L".reg", L".jar",
         L".com", L".cpl", L".msc", L".appx", L".msix", L".iso", L".img", L".vhd", L".vhdx",
-        L".docm", L".xlsm", L".pptm"
+        L".docm", L".xlsm", L".pptm", L".pif", L".scf", L".chm", L".wsc", L".wsh",
+        L".xll", L".xlam", L".dotm", L".potm", L".ppam", L".ppsm", L".sldm", L".msp",
+        L".mst", L".inf", L".gadget", L".application", L".appref-ms", L".diagcab",
+        L".library-ms", L".search-ms", L".searchconnector-ms", L".settingcontent-ms"
     };
     for (auto extension : denied) {
         if (extension.size() != suffix.size()) continue;

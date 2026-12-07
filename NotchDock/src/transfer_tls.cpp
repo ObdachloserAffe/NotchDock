@@ -230,25 +230,60 @@ Stream::~Stream() {
     if (SecIsValidHandle(&context)) DeleteSecurityContext(&context);
 }
 
-bool Stream::wait(bool writing, Clock::time_point limit) const {
+void HandshakeBudget::expire(Clock::time_point now) {
+    for (auto& peer : peers) {
+        const auto first = peer.failures.begin(), last = first + peer.count;
+        const auto expired = std::upper_bound(first, last, now - failureWindow);
+        if (expired != first) std::move(expired, last, first);
+        peer.count = static_cast<size_t>(last - expired);
+    }
+    std::erase_if(peers, [](const auto& peer) { return !peer.count; });
+}
+
+bool HandshakeBudget::allows(uint32_t peer, Clock::time_point now) {
+    expire(now);
+    const auto entry = std::ranges::find(peers, peer, &Peer::address);
+    return entry == peers.end() ? peers.size() < maxTrackedPeers : entry->count < failureLimit;
+}
+
+void HandshakeBudget::record(uint32_t peer, Clock::time_point now, HandshakeResult result) {
+    if (result != HandshakeResult::NonTls && result != HandshakeResult::MalformedHello &&
+        result != HandshakeResult::IdleTimeout) return;
+    expire(now);
+    auto entry = std::ranges::find(peers, peer, &Peer::address);
+    if (entry == peers.end()) {
+        if (peers.size() == maxTrackedPeers) return;
+        peers.push_back({peer});
+        entry = peers.end() - 1;
+    }
+    if (entry->count < failureLimit) entry->failures[entry->count++] = now;
+}
+
+bool Stream::wait(bool writing, Clock::time_point limit, bool* timedOut) const {
     const auto deadline = std::min(expires, limit);
     while (!stop.stop_requested()) {
         const auto remaining = std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now()).count();
-        if (remaining <= 0) return false;
+        if (remaining <= 0) {
+            if (timedOut) *timedOut = true;
+            return false;
+        }
         fd_set sockets;
         FD_ZERO(&sockets);
         FD_SET(socket, &sockets);
         timeval timeout{static_cast<long>(remaining / 1000000), static_cast<long>(remaining % 1000000)};
         const int ready = select(0, writing ? nullptr : &sockets, writing ? &sockets : nullptr, nullptr, &timeout);
-        if (ready != SOCKET_ERROR) return ready > 0 && !stop.stop_requested();
+        if (ready != SOCKET_ERROR) {
+            if (timedOut) *timedOut = ready == 0;
+            return ready > 0 && !stop.stop_requested();
+        }
         if (WSAGetLastError() != WSAEINTR) return false;
     }
     return false;
 }
 
-bool Stream::receive(Clock::time_point limit) {
+bool Stream::receive(Clock::time_point limit, bool* timedOut) {
     const size_t previous = encrypted.size();
-    if (previous >= maxInput || !wait(false, limit)) return false;
+    if (previous >= maxInput || !wait(false, limit, timedOut)) return false;
     const auto count = static_cast<int>(std::min(readBlock, maxInput - previous));
     encrypted.resize(previous + count);
     const int got = recv(socket, encrypted.data() + previous, count, 0);
@@ -273,19 +308,33 @@ void Stream::retain(size_t extra) {
     encrypted.resize(extra);
 }
 
-bool Stream::accept(CredHandle* credentials, std::chrono::milliseconds timeout, std::string_view authority) {
+HandshakeResult Stream::accept(CredHandle* credentials, std::chrono::milliseconds timeout, std::string_view authority) {
     credential = credentials;
     const auto deadline = std::min(expires, Clock::now() + timeout);
     u_long nonblocking = 1;
-    if (ioctlsocket(socket, FIONBIO, &nonblocking) != 0 || !receive(deadline)) return false;
+    if (ioctlsocket(socket, FIONBIO, &nonblocking) != 0) return HandshakeResult::Ignored;
+    bool timedOut{};
+    if (!receive(deadline, &timedOut))
+        return timedOut && !stop.stop_requested() && deadline < expires
+            ? HandshakeResult::IdleTimeout : HandshakeResult::Ignored;
     if (encrypted.front() != 0x16) {
         // Never echo path, authority, headers or input. Recognize only ordinary plaintext HTTP verbs.
         while (encrypted.size() < 8 && !plaintextHttp({encrypted.data(), encrypted.size()}) && receive(deadline)) {}
         if (!authority.empty() && plaintextHttp({encrypted.data(), encrypted.size()}))
             sendRaw(transfer_address::httpsRequired(authority), deadline);
-        return false;
+        return HandshakeResult::NonTls;
     }
+    // After accepting the ClientHello, Schannel may report an alert or an
+    // encrypted TLS 1.3 disconnect when the browser refuses our certificate.
+    bool initialHello = true;
     while (!stop.stop_requested() && Clock::now() < deadline) {
+        if (initialHello && encrypted.size() >= 5) {
+            const auto payload = (static_cast<unsigned char>(encrypted[3]) << 8) |
+                                  static_cast<unsigned char>(encrypted[4]);
+            if (encrypted[1] != 3 || !payload || payload > 16384 ||
+                (encrypted.size() > 5 && encrypted[5] != 1))
+                return HandshakeResult::MalformedHello;
+        }
         SecBuffer in[]{{static_cast<unsigned long>(encrypted.size()), SECBUFFER_TOKEN, encrypted.data()},
                        {0, SECBUFFER_EMPTY, nullptr}};
         SecBufferDesc input{SECBUFFER_VERSION, ARRAYSIZE(in), in};
@@ -294,12 +343,17 @@ bool Stream::accept(CredHandle* credentials, std::chrono::milliseconds timeout, 
         const auto status = AcceptSecurityContext(credential, SecIsValidHandle(&context) ? &context : nullptr,
             &input, serverFlags, SECURITY_NATIVE_DREP, &context, &out.desc, &attributes, nullptr);
         if (status == SEC_E_INCOMPLETE_MESSAGE) {
-            if (!receive(deadline)) return false;
+            if (initialHello && encrypted.size() >= maxInput) return HandshakeResult::MalformedHello;
+            if (!receive(deadline)) return HandshakeResult::Ignored;
             continue;
         }
-        if (status != SEC_E_OK && status != SEC_I_CONTINUE_NEEDED) return false;
+        if (status != SEC_E_OK && status != SEC_I_CONTINUE_NEEDED) {
+            const bool malformed = status == SEC_E_INVALID_TOKEN || status == SEC_E_ILLEGAL_MESSAGE;
+            return initialHello && malformed ? HandshakeResult::MalformedHello : HandshakeResult::Ignored;
+        }
+        initialHello = false;
         const size_t extra = in[1].BufferType == SECBUFFER_EXTRA ? in[1].cbBuffer : 0;
-        if (extra > encrypted.size() || !sendRaw(out.bytes(), deadline)) return false;
+        if (extra > encrypted.size() || !sendRaw(out.bytes(), deadline)) return HandshakeResult::Ignored;
         retain(extra);
         if (status == SEC_E_OK) {
             negotiated.dwVersion = SECPKGCONTEXT_CIPHERINFO_V1;
@@ -307,11 +361,11 @@ bool Stream::accept(CredHandle* credentials, std::chrono::milliseconds timeout, 
                 sizes.cbMaximumMessage && sizes.cbMaximumMessage <= maxInput &&
                 QueryContextAttributesW(&context, SECPKG_ATTR_CIPHER_INFO, &negotiated) == SEC_E_OK &&
                 allowed(negotiated);
-            return established;
+            return established ? HandshakeResult::Accepted : HandshakeResult::Ignored;
         }
-        if (encrypted.empty() && !receive(deadline)) return false;
+        if (encrypted.empty() && !receive(deadline)) return HandshakeResult::Ignored;
     }
-    return false;
+    return HandshakeResult::Ignored;
 }
 
 int Stream::read(std::span<char> destination, Clock::time_point deadline) {

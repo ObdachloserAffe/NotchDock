@@ -228,8 +228,7 @@ struct PhoneShare::State {
     uint64_t transferredBytes{};
     size_t transferredFiles{};
     std::jthread worker;
-    struct HandshakeBudget { uint32_t peer; Clock::time_point retry; unsigned failures; };
-    std::vector<HandshakeBudget> handshakes;
+    transfer_tls::HandshakeBudget handshakes;
 
     void interrupt() {
         SetEvent(closing);
@@ -703,19 +702,15 @@ struct PhoneShare::State {
                     transfer_address::peerAllowed(local, ntohl(peer.sin_addr.s_addr), address.prefix)) {
                     if (!stop.stop_requested() && WSAEventSelect(client, nullptr, 0) == 0) {
                         try {
-                            const auto now = Clock::now();
-                            std::erase_if(handshakes, [now](const auto& entry) { return entry.retry <= now; });
-                            auto entry = std::ranges::find(handshakes, peer.sin_addr.s_addr, &HandshakeBudget::peer);
-                            if (entry == handshakes.end() && handshakes.size() < 128) {
-                                handshakes.push_back({peer.sin_addr.s_addr, now + std::chrono::seconds(30), 0});
-                                entry = std::prev(handshakes.end());
-                            }
-                            if (entry != handshakes.end() && entry->failures < 5) {
+                            const auto peerAddress = peer.sin_addr.s_addr;
+                            if (handshakes.allows(peerAddress, Clock::now())) {
                                 transfer_tls::Stream stream(client, stop, expires);
-                                if (stream.accept(tls->credentials(), std::chrono::seconds(5), authority)) {
-                                    request(stream, peer.sin_addr.s_addr, stop);
+                                const auto result = stream.accept(tls->credentials(), transfer_tls::handshakeTimeout, authority);
+                                handshakes.record(peerAddress, Clock::now(), result);
+                                if (result == transfer_tls::HandshakeResult::Accepted) {
+                                    request(stream, peerAddress, stop);
                                     stream.close();
-                                } else ++entry->failures;
+                                }
                             }
                         }
                         catch (...) { diagnostics::log(diagnostics::Event::TransferRequest, diagnostics::Domain::Internal, 1); }

@@ -60,7 +60,7 @@ struct HttpHandle {
 };
 
 bool httpClient(const Loopback& loopback, const transfer_tls::Certificate* cert, DWORD protocols,
-                const std::function<bool(HINTERNET)>& read) {
+                const std::function<bool(HINTERNET)>& read, DWORD* certificateRejection = nullptr) {
     HttpHandle session{WinHttpOpen(L"NotchDock TLS tests", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
     if (!session.value || !WinHttpSetTimeouts(session.value, 5000, 5000, 5000, 5000)) return false;
@@ -72,9 +72,15 @@ bool httpClient(const Loopback& loopback, const transfer_tls::Certificate* cert,
                                            WINHTTP_DEFAULT_ACCEPT_TYPES, cert ? WINHTTP_FLAG_SECURE : 0)};
     if (!request.value) return false;
     DWORD policy = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
-    if (cert && !WinHttpSetOption(request.value, WINHTTP_OPTION_SECURITY_FLAGS, &policy, sizeof(policy))) return false;
+    if (cert && !certificateRejection &&
+        !WinHttpSetOption(request.value, WINHTTP_OPTION_SECURITY_FLAGS, &policy, sizeof(policy))) return false;
     if (!WinHttpSendRequest(request.value, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request.value, nullptr)) { std::cerr << "WinHTTP " << GetLastError() << "\n"; return false; }
+        !WinHttpReceiveResponse(request.value, nullptr)) {
+        const auto error = GetLastError();
+        if (certificateRejection) *certificateRejection = error;
+        else std::cerr << "WinHTTP " << error << "\n";
+        return false;
+    }
     if (cert) {
         PCCERT_CONTEXT remote{};
         DWORD size = sizeof(remote);
@@ -112,7 +118,7 @@ TransferResult transfer(bool secure, DWORD protocols, size_t byteCount, size_t r
         if (socket == INVALID_SOCKET) return;
         const auto serve = [&] {
             transfer_tls::Stream stream(socket, stop, Clock::now() + 30s, readBlock);
-            if (secure && !stream.accept(cert.credentials())) return false;
+            if (secure && stream.accept(cert.credentials()) != transfer_tls::HandshakeResult::Accepted) return false;
             if (secure) {
                 result.protocol = stream.cipher().dwProtocol;
                 wcsncpy_s(result.suite, stream.cipher().szCipherSuite, _TRUNCATE);
@@ -231,27 +237,30 @@ TEST_CASE("Schannel decrypts partial records and streams 100 MiB without a full 
 }
 
 TEST_CASE("Schannel rejects plaintext, a broken ClientHello, a disconnected peer and a slow handshake") {
-    for (const std::string_view input : {std::string_view("GET /never-echo HTTP/1.1\r\n\r\n"),
-                                        std::string_view("\x16\x03\x03\x00\x01\xff", 6),
-                                        std::string_view{}, std::string_view("\x16", 1)}) {
+    using enum transfer_tls::HandshakeResult;
+    struct Case { std::string_view input; bool disconnect; transfer_tls::HandshakeResult expected; };
+    for (const auto& [input, disconnect, expected] : {
+        Case{"GET /never-echo HTTP/1.1\r\n\r\n", false, NonTls},
+        Case{std::string_view("\x16\x03\x03\x00\x01\xff", 6), false, MalformedHello},
+        Case{"", true, Ignored}, Case{"", false, IdleTimeout}, Case{"\x16", false, Ignored}}) {
         Loopback loopback;
         transfer_tls::Certificate cert;
         REQUIRE(cert.create(loopback.endpoint.sin_addr));
-        bool accepted{};
+        auto result = Accepted;
         std::chrono::milliseconds elapsed{};
         std::jthread worker([&](std::stop_token stop) {
             const auto socket = loopback.acceptClient();
             if (socket == INVALID_SOCKET) return;
             const auto start = Clock::now();
             transfer_tls::Stream stream(socket, stop, start + 5s);
-            accepted = stream.accept(cert.credentials(), 180ms, "127.0.0.1:12345");
+            result = stream.accept(cert.credentials(), 180ms, "127.0.0.1:12345");
             elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
             closesocket(socket);
         });
         const SOCKET client = loopback.connectClient();
         REQUIRE(client != INVALID_SOCKET);
         if (!input.empty()) CHECK(send(client, input.data(), static_cast<int>(input.size()), 0) == input.size());
-        if (input.empty()) shutdown(client, SD_BOTH);
+        if (disconnect) shutdown(client, SD_BOTH);
         if (input.starts_with("GET")) {
             std::string reply;
             std::array<char, 512> bytes{};
@@ -263,9 +272,9 @@ TEST_CASE("Schannel rejects plaintext, a broken ClientHello, a disconnected peer
         }
         worker.join();
         closesocket(client);
-        CHECK_FALSE(accepted);
+        CHECK(result == expected);
         CHECK(elapsed < 1500ms);
-        if (input.size() == 1) CHECK(elapsed >= 130ms);
+        if (expected == IdleTimeout || input.size() == 1) CHECK(elapsed >= 130ms);
     }
 }
 
@@ -286,19 +295,114 @@ TEST_CASE("Schannel handles deterministic malformed ClientHello mutations") {
         hello[0] = 0x16;
         hello[1] = hello[2] = 3;
         hello[4] = 107;
-        hello[5] = 1;
+        hello[5] = 2; // The first handshake message cannot be a ServerHello.
         hello[8] = 103;
         hello[9] = hello[10] = 3;
-        const auto offset = 5 + random() % (hello.size() - 5);
+        const auto offset = 6 + random() % (hello.size() - 6);
         hello[offset] = static_cast<char>(random() & 255);
         const auto bytes = static_cast<int>(6 + random() % (hello.size() - 5));
         CHECK(send(client, hello.data(), bytes, 0) == bytes);
         shutdown(client, SD_SEND);
         {
             transfer_tls::Stream stream(server, {}, Clock::now() + 1s);
-            CHECK_FALSE(stream.accept(cert.credentials(), 180ms));
+            CHECK(stream.accept(cert.credentials(), 180ms) == transfer_tls::HandshakeResult::MalformedHello);
         }
         closesocket(server);
         closesocket(client);
     }
+}
+
+TEST_CASE("Repeated browser certificate refusals do not block the peer") {
+    transfer_tls::HandshakeBudget budget;
+    constexpr uint32_t peer = INADDR_LOOPBACK;
+    for (const DWORD protocol : {WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+                                  WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3}) {
+        for (size_t i = 0; i <= transfer_tls::failureLimit; ++i) {
+            Loopback loopback;
+            transfer_tls::Certificate cert;
+            REQUIRE(cert.create(loopback.endpoint.sin_addr));
+            REQUIRE(budget.allows(peer, Clock::now()));
+            auto result = transfer_tls::HandshakeResult::Accepted;
+            int requestBytes{};
+            std::jthread worker([&] {
+                const SOCKET server = loopback.acceptClient();
+                if (server == INVALID_SOCKET) return;
+                {
+                    transfer_tls::Stream stream(server, {}, Clock::now() + 5s);
+                    result = stream.accept(cert.credentials());
+                    if (result == transfer_tls::HandshakeResult::Accepted) {
+                        std::array<char, 1> buffer{};
+                        requestBytes = stream.read(buffer, Clock::now() + 1s);
+                    }
+                }
+                closesocket(server);
+            });
+            DWORD error{};
+            CHECK_FALSE(httpClient(loopback, &cert, protocol, [](HINTERNET) { return false; }, &error));
+            CHECK(error == ERROR_WINHTTP_SECURE_FAILURE);
+            worker.join();
+            // WinHTTP can finish TLS before its certificate policy refuses HTTP.
+            CHECK((result == transfer_tls::HandshakeResult::Ignored ||
+                   result == transfer_tls::HandshakeResult::Accepted));
+            CHECK(requestBytes <= 0);
+            budget.record(peer, Clock::now(), result);
+        }
+    }
+    CHECK(budget.allows(peer, Clock::now()));
+}
+
+TEST_CASE("Client certificate alerts and disconnects after the server flight are not counted") {
+    // A TLS 1.2 ClientHello advertising ECDHE/ECDSA, P-256 and ECDSA signatures.
+    constexpr char hello[] =
+        "\x16\x03\x01\x00\x47\x01\x00\x00\x43\x03\x03"
+        "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"
+        "\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20"
+        "\x00\x00\x04\xc0\x2c\xc0\x2b\x01\x00\x00\x16"
+        "\x00\x0d\x00\x04\x00\x02\x04\x03" // signature algorithms
+        "\x00\x0a\x00\x04\x00\x02\x00\x17" // supported groups
+        "\x00\x0b\x00\x02\x01\x00"; // uncompressed EC points
+    for (const char alert : {char{0}, char{42}, char{48}}) {
+        Loopback loopback;
+        transfer_tls::Certificate cert;
+        REQUIRE(cert.create(loopback.endpoint.sin_addr));
+        auto result = transfer_tls::HandshakeResult::Accepted;
+        std::jthread worker([&] {
+            const auto server = loopback.acceptClient();
+            if (server == INVALID_SOCKET) return;
+            {
+                transfer_tls::Stream stream(server, {}, Clock::now() + 5s);
+                result = stream.accept(cert.credentials(), 2s);
+            }
+            closesocket(server);
+        });
+        const auto client = loopback.connectClient();
+        REQUIRE(client != INVALID_SOCKET);
+        CHECK(send(client, hello, sizeof(hello) - 1, 0) == sizeof(hello) - 1);
+        std::array<char, 2048> flight{};
+        const auto bytes = recv(client, flight.data(), static_cast<int>(flight.size()), 0);
+        CHECK(bytes > 0);
+        if (alert && bytes > 0) {
+            const char report[]{0x15, 3, 3, 0, 2, 2, alert};
+            CHECK(send(client, report, sizeof(report), 0) == sizeof(report));
+        }
+        shutdown(client, SD_SEND);
+        worker.join();
+        closesocket(client);
+        CHECK(result == transfer_tls::HandshakeResult::Ignored);
+    }
+}
+
+TEST_CASE("Malformed and idle handshakes expire individually in a sliding per-peer window") {
+    using namespace transfer_tls;
+    using enum HandshakeResult;
+    HandshakeBudget budget;
+    const auto start = Clock::now();
+    budget.record(1, start, IdleTimeout);
+    for (size_t i = 1; i < failureLimit; ++i) budget.record(1, start + 20s, MalformedHello);
+    CHECK_FALSE(budget.allows(1, start + 29s));
+    CHECK(budget.allows(2, start + 29s));
+    CHECK(budget.allows(1, start + 30s));
+    budget.record(1, start + 31s, NonTls);
+    CHECK_FALSE(budget.allows(1, start + 49s));
+    CHECK(budget.allows(1, start + 50s));
 }
