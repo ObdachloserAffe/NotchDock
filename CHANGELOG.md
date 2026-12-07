@@ -4,8 +4,17 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ## [Unreleased]
 
+## [0.1.5.0] - 2026-12-07
+
+### Changed
+
+- Songtexte scrollen mit und heben Wörter anhand vorhandener Wortmarken oder geschätzter Zeitpunkte hervor.
+- Die mobile Transferseite und das QR-Popup der Notch wurden überarbeitet.
+
 ### Fixed
 
+- Die ausgeklappte Notch bleibt beim ersten Öffnen lesbar, während das passende Glasbild geladen wird.
+- Albumcover werden bei verzögerter Bereitstellung erneut geladen. Die Desktop-Uhr bleibt hinter normalen Fenstern.
 - Unbekannte Netze verwenden dieselbe Transfer-Richtlinie wie öffentliche Netze. Abgelehnte Browser-Zertifikate belasten den Handshake-Zähler nicht. Zählbare Fehler laufen einzeln nach 30 Sekunden ab.
 - Die Upload-Sperrliste enthält weitere aktive Windows- und Office-Dateitypen.
 

@@ -176,8 +176,8 @@ public:
         return true;
     }
 
-    bool matches(RECT area) const {
-        return !current.image.empty() && EqualRect(&current.request.area, &area);
+    bool matches(RECT area, unsigned dpi) const {
+        return !current.image.empty() && current.request.dpi == dpi && EqualRect(&current.request.area, &area);
     }
     const std::vector<unsigned>& image() const { return current.image; }
     int columns() const { return current.columns; }
@@ -267,7 +267,7 @@ public:
         RECT area{};
         if (!running || !GetWindowRect(window, &area)) return false;
         InflateRect(&area, -padding, -padding);
-        return backdrop.matches(area);
+        return backdrop.matches(area, GetDpiForWindow(window));
     }
 
     bool enabled() const { return running; }

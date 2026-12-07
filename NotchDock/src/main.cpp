@@ -77,14 +77,15 @@ constexpr wchar_t desktopClockClass[] = L"NotchDock.DesktopClock";
 constexpr UINT redrawDesktopMessage = WM_APP + 5;
 constexpr int expandedWidth = 460;
 constexpr int expandedHeight = 174;
-constexpr int phoneWidth = 180;
-constexpr int phoneHeight = 348;
-constexpr int phoneInactiveHeight = 184;
+constexpr int phoneWidth = 228;
+constexpr int phoneHeight = 392;
+constexpr int phoneInactiveHeight = 218;
 constexpr int lyricsWidth = 226;
 constexpr int lyricsHeight = 248;
 constexpr int cameraWidth = 208;
 constexpr int cameraHeight = 177;
-constexpr float phoneLeft = 444;
+constexpr float phoneLeft = expandedWidth + 8;
+constexpr float phoneRight = expandedWidth + phoneWidth - 1;
 
 constexpr auto previousButton = D2D1_RECT_F{301, 72, 340, 112};
 constexpr auto toggleButton = D2D1_RECT_F{345, 72, 392, 112};
@@ -157,14 +158,15 @@ constexpr D2D1_RECT_F clipboardCard(size_t slot) {
 }
 constexpr auto clearShelf = D2D1_RECT_F{405, 41, 430, 65};
 constexpr auto sendPhone = D2D1_RECT_F{203, 41, 331, 65};
-constexpr float phoneContentLeft = 456, phoneContentRight = 628;
-constexpr auto finishPhone = D2D1_RECT_F{phoneContentLeft, 310, phoneContentRight, 336};
-constexpr auto finishInactivePhone = D2D1_RECT_F{454, 151, 629, 175};
-constexpr auto approvePhone = D2D1_RECT_F{phoneContentLeft, 276, 538, 300};
-constexpr auto declinePhone = D2D1_RECT_F{546, 276, phoneContentRight, 300};
-constexpr auto copyPhone = D2D1_RECT_F{phoneContentLeft, 202, phoneContentRight, 230};
-constexpr auto networkSettingsPhone = D2D1_RECT_F{454, 85, 629, 109};
-constexpr auto allowPublicPhone = D2D1_RECT_F{454, 117, 629, 141};
+constexpr float phoneContentLeft = phoneLeft + 16, phoneContentRight = phoneRight - 16;
+constexpr float phoneCenter = (phoneContentLeft + phoneContentRight) / 2;
+constexpr auto finishPhone = D2D1_RECT_F{phoneContentLeft, 342, phoneContentRight, 374};
+constexpr auto finishInactivePhone = D2D1_RECT_F{phoneContentLeft, 168, phoneContentRight, 200};
+constexpr auto approvePhone = D2D1_RECT_F{phoneContentLeft, 295, phoneCenter - 4, 326};
+constexpr auto declinePhone = D2D1_RECT_F{phoneCenter + 4, 295, phoneContentRight, 326};
+constexpr auto copyPhone = D2D1_RECT_F{phoneContentLeft, 211, phoneContentRight, 243};
+constexpr auto networkSettingsPhone = D2D1_RECT_F{phoneContentLeft, 84, phoneContentRight, 115};
+constexpr auto allowPublicPhone = D2D1_RECT_F{phoneContentLeft, 123, phoneContentRight, 154};
 enum class PhoneAction { Finish, Copy, Approve, Decline, NetworkSettings, AllowPublic };
 constexpr D2D1_RECT_F phoneButtons[]{finishPhone, copyPhone, approvePhone, declinePhone, networkSettingsPhone, allowPublicPhone};
 D2D1_RECT_F phoneButton(const PhoneShare& share, int index) {
@@ -182,7 +184,7 @@ bool phoneActionAvailable(const PhoneShare& share, PhoneAction action) {
     }
     return false;
 }
-constexpr auto closePhone = D2D1_RECT_F{608, 8, 632, 30};
+constexpr auto closePhone = D2D1_RECT_F{phoneContentRight - 26, 13, phoneContentRight, 39};
 constexpr auto lyricsButton = D2D1_RECT_F{367, 7, 432, 32};
 constexpr auto retryLyrics = D2D1_RECT_F{456, 139, 572, 164};
 constexpr auto olderFiles = D2D1_RECT_F{346, 41, 371, 65};
@@ -283,6 +285,8 @@ public:
                makeFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL, detailFormat) &&
                makeFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL, phoneFormat) &&
                SUCCEEDED(phoneFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER)) &&
+               makeFormat(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, phoneActionFormat) &&
+               makeFormat(23.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, phonePinFormat, L"Consolas") &&
                makeFormat(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, lyricFormat) &&
                SUCCEEDED(lyricFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)) &&
                makeFormat(9.0f, DWRITE_FONT_WEIGHT_NORMAL, lyricSourceFormat) &&
@@ -321,8 +325,10 @@ public:
         const float right = static_cast<float>(size.cx) - 1.0f;
         const float bottom = static_cast<float>(size.cy) - 1.0f;
         const float radius = panelRadius(static_cast<float>(size.cy), scale, expansion);
-        const auto pill = D2D1::RoundedRect(D2D1::RectF(1, 1, right, bottom),
-                                          radius, radius);
+        const bool phoneRail = phonePanel && !incoming && expansion == 1.0;
+        const auto pill = D2D1::RoundedRect(D2D1::RectF(1, 1,
+            phoneRail ? std::min(right, expandedWidth * scale - 1) : right,
+            phoneRail ? std::min(bottom, expandedHeight * scale - 1) : bottom), radius, radius);
         target->BeginDraw();
         target->PushAxisAlignedClip({0, 0, static_cast<float>(size.cx), static_cast<float>(size.cy)},
                                     D2D1_ANTIALIAS_MODE_ALIASED);
@@ -351,16 +357,36 @@ public:
         const bool glass = appearance.surface == Appearance::Surface::Glass;
         glassBounds = {position.x, position.y, position.x + size.cx, position.y + size.cy};
         const float units = outline ? scale : 1.0f;
-        auto* live = glass ? liveGlassBackground(size.cx / units, size.cy / units) : nullptr;
-        auto* panelBrush = glass ? glassBackground(background, right / units, bottom / units, live != nullptr)
+        const auto dpi = static_cast<unsigned>(std::lround(scale * 96));
+        auto* live = glass && liveGlass.matches(glassBounds, dpi)
+            ? liveGlassBackground(size.cx / units, size.cy / units) : nullptr;
+        // The compact capture cannot cover the expanded surface. Use a dark base until
+        // the worker has captured these exact bounds, or while capture is unavailable.
+        const bool glassBase = glass && expansion > 0 && !live;
+        const bool darkGlass = live || glassBase;
+        auto* panelBrush = glass ? glassBackground(background, right / units, bottom / units, darkGlass)
                                  : brush.Get();
-        auto* rim = glass ? glassRim(right / units, bottom / units, live != nullptr) : brush.Get();
+        auto* rim = glass ? glassRim(right / units, bottom / units, darkGlass) : brush.Get();
+        auto* base = live ? live : glassBase ? brush.Get() : nullptr;
         const float rimWidth = glass ? glass::liquid.rimWidth : 1.0f;
+        const auto drawPhoneSurface = [&](float factor) {
+            if (!phoneRail || right <= (phoneLeft + 16) * scale) return;
+            const auto card = D2D1::RoundedRect(
+                {phoneLeft * factor, 5 * factor, right / units, bottom / units}, 19 * factor, 19 * factor);
+            if (live) {
+                drawGlassShadow([&](float stroke) { target->DrawRoundedRectangle(card, brush.Get(), stroke / units); });
+            }
+            brush->SetColor(D2D1::ColorF(background));
+            if (base) target->FillRoundedRectangle(card, base);
+            target->FillRoundedRectangle(card, panelBrush);
+            brush->SetColor(D2D1::ColorF(appearance.edgeColor()));
+            target->DrawRoundedRectangle(card, rim, rimWidth / units);
+        };
         if (backdrop) backdrop->SetOpacity(glass ? 0.16f : 1.0f);
         if (outline) {
             target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
             if (live) drawGlassShadow([&](float stroke) { target->DrawGeometry(outline, brush.Get(), stroke / scale); });
-            if (live) target->FillGeometry(outline, live);
+            if (base) target->FillGeometry(outline, base);
             target->FillGeometry(outline, panelBrush);
             if (backdrop) {
                 sizeAlbumBackdrop(1.0f);
@@ -368,11 +394,12 @@ public:
             }
             brush->SetColor(D2D1::ColorF(border));
             target->DrawGeometry(outline, focused ? brush.Get() : rim, rimWidth / scale);
+            drawPhoneSurface(1);
         } else {
             if (live) {
                 drawGlassShadow([&](float stroke) { target->DrawRoundedRectangle(pill, brush.Get(), stroke); });
-                target->FillRoundedRectangle(pill, live);
             }
+            if (base) target->FillRoundedRectangle(pill, base);
             target->FillRoundedRectangle(pill, panelBrush);
             if (backdrop) {
                 sizeAlbumBackdrop(scale);
@@ -383,6 +410,7 @@ public:
             }
             brush->SetColor(D2D1::ColorF(border));
             target->DrawRoundedRectangle(pill, focused ? brush.Get() : rim, rimWidth);
+            drawPhoneSurface(scale);
         }
         target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
         const bool fadeContent = contentOpacity < 1.0f &&
@@ -394,7 +422,7 @@ public:
         }
         if (expansion == 1.0 && (shelfOpen || incoming)) {
             drawShelf(shelf, firstFile, incoming);
-            if (phonePanel && !incoming) drawPhoneShare(phoneShare, phoneFocus);
+            if (phoneRail && right >= (phoneRight - 1) * scale) drawPhoneShare(phoneShare, phoneFocus, scale);
         } else if (expansion == 1.0 && clipboardOpen) {
             drawClipboard(history, filter, firstClip, clipStatus);
         } else if (expansion == 1.0 && widgetsOpen) {
@@ -1288,26 +1316,43 @@ private:
         }
     }
 
-    void drawPhoneShare(const PhoneShare& share, int focus) {
-        const auto panel = D2D1::RoundedRect(
-            {phoneLeft, 5, expandedWidth + phoneWidth - 1.0f,
-             static_cast<float>((share.active() ? phoneHeight : phoneInactiveHeight) - 1)}, 12, 12);
-        brush->SetColor(D2D1::ColorF(palette::background));
-        target->FillRoundedRectangle(panel, brush.Get());
-        brush->SetColor(D2D1::ColorF(palette::border));
-        target->DrawRoundedRectangle(panel, brush.Get());
-        text(L"Handy-Transfer", artistFormat.Get(), {455, 12, 604, 32}, palette::foreground);
-        label(closePhone, L"\u00D7", true);
+    void drawPhoneShare(const PhoneShare& share, int focus, float scale) {
+        const auto centerText = [&](std::wstring_view value, IDWriteTextFormat* format,
+                                    D2D1_RECT_F box, unsigned color) {
+            format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            text(value, format, box, color);
+            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        };
+        const auto button = [&](D2D1_RECT_F box, std::wstring_view value, bool primary = false) {
+            const auto shape = D2D1::RoundedRect(box, 10, 10);
+            brush->SetColor(D2D1::ColorF(0xFFFFFF, primary ? 0.96f : 0.085f));
+            target->FillRoundedRectangle(shape, brush.Get());
+            if (!primary) {
+                brush->SetColor(D2D1::ColorF(0xFFFFFF, 0.16f));
+                target->DrawRoundedRectangle(shape, brush.Get());
+            }
+            centerText(value, phoneActionFormat.Get(), box, primary ? 0x141414 : 0xFAFAFA);
+        };
+        text(L"Handy-Transfer", titleFormat.Get(),
+             {phoneContentLeft, 16, closePhone.left - 8, 39}, 0xFFFFFF);
+        button(closePhone, L"\u00D7");
         if (share.active()) {
             const ui_pixels::Grid grid(target.Get());
-            const float module = grid.x(4) - grid.x(0);
-            const float x = grid.x(468), y = grid.y(39), quiet = 4 * module;
-            const float size = PhoneShare::qrSize * module + 2 * quiet;
+            const float module = std::floor(4 * scale) / scale;
+            const float quiet = 4 * module;
+            const float size = (PhoneShare::qrSize + 8) * module;
+            const float x = grid.x(phoneCenter - size / 2), y = grid.y(48);
+            const auto tile = D2D1::RoundedRect({x, y, x + size, y + size}, 11, 11);
+            brush->SetColor(D2D1::ColorF(0u, 0.22f));
+            target->FillRoundedRectangle(D2D1::RoundedRect({x - 2, y + 2, x + size + 2, y + size + 5}, 13, 13),
+                                         brush.Get());
             brush->SetColor(D2D1::ColorF(0xFFFFFF));
-            target->FillRectangle({x, y, x + size, y + size}, brush.Get());
+            target->FillRoundedRectangle(tile, brush.Get());
             const auto previous = target->GetAntialiasMode();
             target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            brush->SetColor(D2D1::ColorF(0x000000u));
+            brush->SetColor(D2D1::ColorF(0u));
             for (int row = 0; row < PhoneShare::qrSize; ++row) {
                 for (int column = 0; column < PhoneShare::qrSize; ++column) {
                     if (!share.code()[row * PhoneShare::qrSize + column]) continue;
@@ -1317,40 +1362,49 @@ private:
                 }
             }
             target->SetAntialiasMode(previous);
-            label(copyPhone, L"Link kopieren", true);
+            button(copyPhone, L"Link kopieren");
             const auto approval = share.approval();
-            const bool strict = share.strict();
             if (approval != PhoneShare::Approval::None) {
                 const bool remember = approval == PhoneShare::Approval::Remember;
-                const auto title = strict ? share.peerLabel() :
+                const auto title = approval == PhoneShare::Approval::Strict ? share.peerLabel() :
                     std::wstring(remember ? L"Gekoppeltes Ger\u00E4t merken?" : L"Bekanntes Ger\u00E4t zulassen?");
-                text(title,
-                     detailFormat.Get(), {phoneContentLeft, 244, phoneContentRight, 261}, palette::foreground);
+                centerText(title, phoneFormat.Get(), {phoneContentLeft, 251, phoneContentRight, 274}, 0xFFFFFF);
                 if (approval == PhoneShare::Approval::Strict)
-                    text(share.fingerprint(), detailFormat.Get(),
-                         {phoneContentLeft, 260, phoneContentRight, 275}, palette::secondary);
-                label(approvePhone, remember ? L"Merken" : L"Zulassen", true);
-                label(declinePhone, remember ? L"Nicht merken" : L"Ablehnen", true);
+                    centerText(share.fingerprint(), detailFormat.Get(),
+                               {phoneContentLeft, 274, phoneContentRight, 291}, 0xD4D4D4);
+                button(approvePhone, remember ? L"Merken" : L"Zulassen");
+                button(declinePhone, remember ? L"Nicht merken" : L"Ablehnen");
             } else {
-                text(share.status(), phoneFormat.Get(),
-                     {phoneContentLeft, 247, phoneContentRight, 275}, palette::foreground);
-                if (strict) text(L"Strenger Modus", detailFormat.Get(),
-                                 {phoneContentLeft, 278, phoneContentRight, 294}, palette::secondary);
+                const auto status = share.status();
+                constexpr std::wstring_view pinPrefix = L"Kopplungscode ";
+                if (status.starts_with(pinPrefix)) {
+                    centerText(L"Kopplungscode", phoneActionFormat.Get(),
+                               {phoneContentLeft, 254, phoneContentRight, 274}, 0xD4D4D4);
+                    centerText(std::wstring_view(status).substr(pinPrefix.size()), phonePinFormat.Get(),
+                               {phoneContentLeft, 274, phoneContentRight, 308}, 0xFFFFFF);
+                } else {
+                    centerText(status, phoneFormat.Get(), {phoneContentLeft, 254, phoneContentRight, 308}, 0xFFFFFF);
+                }
+                if (share.strict())
+                    centerText(L"Strenger Modus", detailFormat.Get(),
+                               {phoneContentLeft, 311, phoneContentRight, 328}, 0xD4D4D4);
             }
         } else {
             const auto message = share.publicBlocked() ? std::wstring_view(L"Netzfreigabe gesperrt.") :
                 share.error().empty() ? std::wstring_view(L"Freigabe beendet.") : std::wstring_view(share.error());
-            text(message, phoneFormat.Get(), {454, 48, 630, 83}, palette::secondary);
+            text(message, phoneFormat.Get(), {phoneContentLeft, 48, phoneContentRight, 80}, 0xE2E2E2);
             if (share.publicBlocked()) {
-                label(networkSettingsPhone, L"Netzwerk-Einstellungen", true);
-                if (share.asksPublicPermission()) label(allowPublicPhone, L"Trotzdem erlauben", true);
+                button(networkSettingsPhone, L"Netzwerk-Einstellungen");
+                if (share.asksPublicPermission()) button(allowPublicPhone, L"Trotzdem erlauben");
             }
         }
-        label(phoneButton(share, 0), share.connected() ? L"Trennen" :
-              share.active() ? L"Fertig" : share.publicBlocked() ? L"Abbrechen" : L"Zur\u00FCck", true, true);
+        button(phoneButton(share, 0), share.connected() ? L"Trennen" :
+               share.active() ? L"Fertig" : share.publicBlocked() ? L"Abbrechen" : L"Zur\u00FCck", true);
         if (focus >= 0 && phoneActionAvailable(share, static_cast<PhoneAction>(focus))) {
-            brush->SetColor(D2D1::ColorF(palette::foreground));
-            target->DrawRoundedRectangle(D2D1::RoundedRect(phoneButton(share, focus), 6, 6), brush.Get(), 2);
+            const auto box = phoneButton(share, focus);
+            brush->SetColor(D2D1::ColorF(0xFFFFFF));
+            target->DrawRoundedRectangle(D2D1::RoundedRect(
+                {box.left - 3, box.top - 3, box.right + 3, box.bottom + 3}, 13, 13), brush.Get(), 1.5f);
         }
     }
 
@@ -1872,6 +1926,8 @@ private:
     ComPtr<ID2D1SolidColorBrush> lyricWordBrush;
     ComPtr<IDWriteTextFormat> detailFormat;
     ComPtr<IDWriteTextFormat> phoneFormat;
+    ComPtr<IDWriteTextFormat> phoneActionFormat;
+    ComPtr<IDWriteTextFormat> phonePinFormat;
     struct ClipboardBitmap {
         std::weak_ptr<const ClipboardHistory::Entry> source;
         ComPtr<ID2D1Bitmap> bitmap;
@@ -2045,10 +2101,13 @@ private:
         const LONG left = std::clamp(centered, anchor.left, std::max(anchor.left, anchor.right - size.cx));
         const int tab = incoming || shelfOpen ? 1 : clipboardOpen ? 2 : widgetsOpen ? 3 :
                         controlsOpen ? 4 : launcherOpen ? 5 : callOpen ? 6 : 0;
-        if (std::exchange(paintedTab, tab) != tab && progress == 1.0) {
+        if (progress != 1.0 || !paintedTab) {
+            tabMotion.reset(1.0);
+        } else if (*paintedTab != tab) {
             tabMotion.reset(0.55);
             tabMotion.moveTo(1.0, now, std::chrono::milliseconds(105));
         }
+        paintedTab = progress == 1.0 ? std::optional{tab} : std::nullopt;
         constexpr Media::Action actions[]{Media::Action::Previous, Media::Action::Toggle, Media::Action::Next};
         std::array<float, 3> hover{};
         for (size_t i = 0; i < hover.size(); ++i) {
@@ -2456,9 +2515,13 @@ private:
         refreshDesktopClock();
     }
 
+    bool layoutMoving(Clock::time_point now) const {
+        return progress != goal || railMotion.active(now) || heightMotion.active(now);
+    }
+
     bool motionActive() const {
         const auto now = Clock::now();
-        return progress != goal || railMotion.active(now) || heightMotion.active(now) ||
+        return layoutMoving(now) ||
             (lyricsOpen && mediaExpanded && fullyOpen() && surface.lyricsAnimating(now)) ||
             tabMotion.active(now) || std::ranges::any_of(hoverMotion, [now](const auto& motion) {
                 return motion.active(now);
@@ -3244,7 +3307,7 @@ private:
                 updateProgressTimer();
                 refresh = true;
             }
-            if (!manual && !incoming && !draggingOut && !widgetDrag && !launcherModal) animateTo(0.0);
+            if (!manual && !incoming && !draggingOut && !widgetDrag && !launcherModal && !phonePanel) animateTo(0.0);
             else if (refresh) redraw();
             return 0;
         }
@@ -3285,7 +3348,7 @@ private:
                 return 0;
             }
             if (wp == gameStripTimer && gameStripRunning) gameStrip.update(appInstance, hwnd);
-            if (wp == glassTimer && glassTimerRunning && !motionActive() &&
+            if (wp == glassTimer && glassTimerRunning && !layoutMoving(Clock::now()) &&
                 IsWindowVisible(hwnd) && surface.refreshGlass(dpi)) redraw();
             if (wp == desktopClockTimer) refreshDesktopClock();
             if (wp == meterTimer && callActive) {
@@ -3546,7 +3609,7 @@ private:
     double progress{};
     double goal{};
     bool animationRunning{}, openViewPending{};
-    int paintedTab{};
+    std::optional<int> paintedTab;
     ui_motion::Tween opening;
     ui_motion::Tween railMotion;
     ui_motion::Tween heightMotion{expandedHeight};
