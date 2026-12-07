@@ -75,7 +75,8 @@ constexpr UINT redrawDesktopMessage = WM_APP + 5;
 constexpr int expandedWidth = 460;
 constexpr int expandedHeight = 174;
 constexpr int phoneWidth = 180;
-constexpr int phoneHeight = 440;
+constexpr int phoneHeight = 348;
+constexpr int phoneInactiveHeight = 184;
 constexpr int lyricsWidth = 226;
 constexpr int lyricsHeight = 216;
 constexpr int cameraWidth = 208;
@@ -153,14 +154,20 @@ constexpr D2D1_RECT_F clipboardCard(size_t slot) {
 }
 constexpr auto clearShelf = D2D1_RECT_F{405, 41, 430, 65};
 constexpr auto sendPhone = D2D1_RECT_F{203, 41, 331, 65};
-constexpr auto finishPhone = D2D1_RECT_F{454, 402, 629, 429};
-constexpr auto approvePhone = D2D1_RECT_F{454, 363, 536, 393};
-constexpr auto declinePhone = D2D1_RECT_F{542, 363, 629, 393};
-constexpr auto copyPhone = D2D1_RECT_F{454, 229, 629, 254};
-constexpr auto networkSettingsPhone = D2D1_RECT_F{454, 206, 629, 233};
-constexpr auto allowPublicPhone = D2D1_RECT_F{454, 246, 629, 278};
+constexpr float phoneContentLeft = 456, phoneContentRight = 628;
+constexpr auto finishPhone = D2D1_RECT_F{phoneContentLeft, 310, phoneContentRight, 336};
+constexpr auto finishInactivePhone = D2D1_RECT_F{454, 151, 629, 175};
+constexpr auto approvePhone = D2D1_RECT_F{phoneContentLeft, 276, 538, 300};
+constexpr auto declinePhone = D2D1_RECT_F{546, 276, phoneContentRight, 300};
+constexpr auto copyPhone = D2D1_RECT_F{phoneContentLeft, 202, phoneContentRight, 230};
+constexpr auto networkSettingsPhone = D2D1_RECT_F{454, 85, 629, 109};
+constexpr auto allowPublicPhone = D2D1_RECT_F{454, 117, 629, 141};
 enum class PhoneAction { Finish, Copy, Approve, Decline, NetworkSettings, AllowPublic };
 constexpr D2D1_RECT_F phoneButtons[]{finishPhone, copyPhone, approvePhone, declinePhone, networkSettingsPhone, allowPublicPhone};
+D2D1_RECT_F phoneButton(const PhoneShare& share, int index) {
+    return index == static_cast<int>(PhoneAction::Finish) && !share.active()
+        ? finishInactivePhone : phoneButtons[index];
+}
 bool phoneActionAvailable(const PhoneShare& share, PhoneAction action) {
     switch (action) {
     case PhoneAction::Finish: return true;
@@ -1262,7 +1269,8 @@ private:
 
     void drawPhoneShare(const PhoneShare& share, int focus) {
         const auto panel = D2D1::RoundedRect(
-            {phoneLeft, 5, expandedWidth + phoneWidth - 1.0f, phoneHeight - 1.0f}, 12, 12);
+            {phoneLeft, 5, expandedWidth + phoneWidth - 1.0f,
+             static_cast<float>((share.active() ? phoneHeight : phoneInactiveHeight) - 1)}, 12, 12);
         brush->SetColor(D2D1::ColorF(palette::background));
         target->FillRoundedRectangle(panel, brush.Get());
         brush->SetColor(D2D1::ColorF(palette::border));
@@ -1288,12 +1296,7 @@ private:
                 }
             }
             target->SetAntialiasMode(previous);
-            text(share.url(), phoneFormat.Get(), {454, 187, 630, 225}, palette::secondary);
             label(copyPhone, L"Link kopieren", true);
-            text(std::wstring(L"SHA-256: ") + std::wstring(share.fingerprint()), detailFormat.Get(),
-                 {454, 257, 630, 278}, palette::foreground);
-            text(L"Im Browser unter Zertifikatdetails vergleichen", phoneFormat.Get(),
-                 {454, 279, 630, 307}, palette::secondary);
             const auto approval = share.approval();
             const bool strict = share.strict();
             if (approval != PhoneShare::Approval::None) {
@@ -1301,34 +1304,32 @@ private:
                 const auto title = strict ? share.peerLabel() :
                     std::wstring(remember ? L"Gekoppeltes Ger\u00E4t merken?" : L"Bekanntes Ger\u00E4t zulassen?");
                 text(title,
-                     detailFormat.Get(), {454, 307, 630, 333}, palette::foreground);
-                text(strict ? L"Fingerabdruck und IP am Handy vergleichen." : L"Nur im eigenen WLAN best\u00E4tigen.", phoneFormat.Get(),
-                     {454, 333, 630, 362}, palette::secondary);
+                     detailFormat.Get(), {phoneContentLeft, 244, phoneContentRight, 261}, palette::foreground);
+                if (approval == PhoneShare::Approval::Strict)
+                    text(share.fingerprint(), detailFormat.Get(),
+                         {phoneContentLeft, 260, phoneContentRight, 275}, palette::secondary);
                 label(approvePhone, remember ? L"Merken" : L"Zulassen", true);
                 label(declinePhone, remember ? L"Nicht merken" : L"Ablehnen", true);
             } else {
-                text(share.status(), detailFormat.Get(), {454, 309, 630, 340}, palette::foreground);
-                text(strict ? L"Strenger Modus aktiv" : L"Normaler Modus", detailFormat.Get(),
-                     {454, 341, 630, 362}, palette::secondary);
-                text(strict ? L"Fremdes Netz. Besser: eigener Handy-Hotspot. Die Firewall kann blockieren." :
-                              L"Falls keine Verbindung: Windows-Firewall pr\u00FCfen.", phoneFormat.Get(),
-                     {454, 368, 630, 399}, palette::secondary);
+                text(share.status(), phoneFormat.Get(),
+                     {phoneContentLeft, 247, phoneContentRight, 275}, palette::foreground);
+                if (strict) text(L"Strenger Modus", detailFormat.Get(),
+                                 {phoneContentLeft, 278, phoneContentRight, 294}, palette::secondary);
             }
         } else {
-            text(share.error().empty() ? L"Die Freigabe ist beendet." : std::wstring_view(share.error()),
-                 phoneFormat.Get(), {454, 71, 630, 133}, palette::secondary);
+            const auto message = share.publicBlocked() ? std::wstring_view(L"Netzfreigabe gesperrt.") :
+                share.error().empty() ? std::wstring_view(L"Freigabe beendet.") : std::wstring_view(share.error());
+            text(message, phoneFormat.Get(), {454, 48, 630, 83}, palette::secondary);
             if (share.publicBlocked()) {
-                text(L"Eigenes Netz, z. B. Handy-Hotspot? In den Windows-Einstellungen als Privat markieren.",
-                     phoneFormat.Get(), {454, 140, 630, 205}, palette::secondary);
-                label(networkSettingsPhone, L"Netzwerkeinstellungen", true);
+                label(networkSettingsPhone, L"Netzwerk-Einstellungen", true);
                 if (share.asksPublicPermission()) label(allowPublicPhone, L"Trotzdem erlauben", true);
             }
         }
-        label(finishPhone, share.knownConnected() || (share.active() && share.strict()) ? L"Trennen" :
+        label(phoneButton(share, 0), share.connected() ? L"Trennen" :
               share.active() ? L"Fertig" : share.publicBlocked() ? L"Abbrechen" : L"Zur\u00FCck", true, true);
         if (focus >= 0 && phoneActionAvailable(share, static_cast<PhoneAction>(focus))) {
             brush->SetColor(D2D1::ColorF(palette::foreground));
-            target->DrawRoundedRectangle(D2D1::RoundedRect(phoneButtons[focus], 6, 6), brush.Get(), 2);
+            target->DrawRoundedRectangle(D2D1::RoundedRect(phoneButton(share, focus), 6, 6), brush.Get(), 2);
         }
     }
 
@@ -1864,7 +1865,7 @@ private:
         const bool showLyrics = lyricsOpen && mediaExpanded;
         const bool showCamera = cameraOpen && callActive;
         const int railWidth = showPhone ? phoneWidth : showLyrics ? lyricsWidth : showCamera ? cameraWidth : 0;
-        const int targetHeight = showPhone ? phoneHeight : showLyrics ? lyricsHeight :
+        const int targetHeight = showPhone ? (phoneShare.active() ? phoneHeight : phoneInactiveHeight) : showLyrics ? lyricsHeight :
             showCamera ? cameraHeight : expandedHeight;
         const auto now = Clock::now();
         railMotion.moveTo(railWidth, now, std::chrono::milliseconds(160));
@@ -2562,7 +2563,7 @@ private:
             if (phonePanel) {
                 if (clicked(closePhone)) endPhoneShare();
                 else for (int i = 0; i < ARRAYSIZE(phoneButtons); ++i) {
-                    if (clicked(phoneButtons[i]) && phoneActionAvailable(phoneShare, static_cast<PhoneAction>(i))) {
+                    if (clicked(phoneButton(phoneShare, i)) && phoneActionAvailable(phoneShare, static_cast<PhoneAction>(i))) {
                         runPhoneAction(static_cast<PhoneAction>(i));
                         break;
                     }

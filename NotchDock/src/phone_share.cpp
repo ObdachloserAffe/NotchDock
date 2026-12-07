@@ -775,12 +775,11 @@ void PhoneShare::addReceived(FileShelf& shelf) {
         drain(*state);
         if (state->addressLost || state->networkLost) {
             stop();
-            failure = L"Das Netzwerk hat sich ge\u00E4ndert. Bitte eine neue Freigabe starten.";
+            failure = L"Netzwechsel. Freigabe neu starten.";
         } else if (state->finished) {
             const bool completed = state->strictMode && state->transferred;
             stop();
-            failure = completed ? L"Datei \u00FCbertragen. Die einmalige Freigabe ist beendet." :
-                                  L"Die Freigabe ist beendet oder abgelaufen.";
+            failure = completed ? L"Datei \u00FCbertragen. Freigabe beendet." : L"Freigabe beendet.";
         }
     }
     std::erase_if(stopping, [&](const auto& session) {
@@ -792,11 +791,12 @@ void PhoneShare::addReceived(FileShelf& shelf) {
 std::wstring PhoneShare::status() const {
     if (!state) return {};
     if (state->markingFailed) return L"Datei ohne Herkunftsschutz verworfen.";
-    if (state->paired && knownConnected())
-        return std::wstring(L"Bekanntes Ger\u00E4t verbunden: ") +
-            phone_devices::name(static_cast<phone_devices::Kind>(state->connectedKind.load()));
-    if (state->paired) return L"Handy gekoppelt";
-    if (state->pairingLocked) return L"Kopplung gesperrt. Neu starten.";
+    if (state->paired) {
+        const int kind = state->connectedKind.load();
+        return kind < 0 ? L"Handy verbunden" :
+            std::wstring(phone_devices::name(static_cast<phone_devices::Kind>(kind))) + L" verbunden";
+    }
+    if (state->pairingLocked) return L"Kopplung gesperrt";
     return L"Kopplungscode " + state->shownPin;
 }
 
@@ -812,11 +812,10 @@ void PhoneShare::decide(bool allow) {
         SetEvent(state->decision);
 }
 
-bool PhoneShare::knownConnected() const {
-    return state && state->paired && state->connectedKind >= 0;
+bool PhoneShare::connected() const {
+    return state && state->paired;
 }
 
-std::wstring_view PhoneShare::url() const { return state ? std::wstring_view(state->shownUrl) : std::wstring_view{}; }
 std::wstring_view PhoneShare::fingerprint() const {
     return state ? std::wstring_view(state->shownFingerprint) : std::wstring_view{};
 }
@@ -834,7 +833,7 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
     stop();
     failure.clear();
     if (std::ranges::any_of(stopping, [](const auto& session) { return !session->finished.load(); })) {
-        failure = L"Vorherige Freigaben werden noch beendet.";
+        failure = L"Vorherige Freigabe endet noch.";
         return false;
     }
     auto pending = std::make_unique<State>();
@@ -862,13 +861,13 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
     }
     pending->strictMode = action == phone_security::Action::Strict;
     pending->allowAllTypes = policy.allTypes && !pending->strictMode;
-    failure = L"Lokale Freigabe konnte nicht gestartet werden.";
+    failure = L"Freigabe konnte nicht starten.";
     auto& endpoint = pending->address.endpoint;
     pending->tls = std::make_unique<transfer_tls::Certificate>();
     if (!pending->tls->create(endpoint.sin_addr)) {
         diagnostics::log(diagnostics::Event::TransferWorker, diagnostics::Domain::HResult,
                          static_cast<uint32_t>(pending->tls->credentialError()));
-        failure = L"HTTPS-Zertifikat konnte nicht bereitgestellt werden.";
+        failure = L"HTTPS-Zertifikat nicht verf\u00FCgbar.";
         return false;
     }
     pending->shownFingerprint = pending->tls->fingerprint();
@@ -894,7 +893,7 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
     pending->authority = std::string(host) + ":" + std::to_string(ntohs(endpoint.sin_port));
     pending->origin = "https://" + pending->authority;
     if (!pending->watchAddress()) {
-        failure = L"Die Netzwerkadresse ist nicht mehr verf\u00FCgbar. Bitte erneut versuchen.";
+        failure = L"Netzwerkadresse nicht verf\u00FCgbar.";
         return false;
     }
     pending->expires = Clock::now() + std::chrono::minutes(limits.minutes);

@@ -21,7 +21,6 @@ public:
     const Qr& code() const { return qr; }
     const std::wstring& error() const { return failure; }
     std::wstring status() const;
-    std::wstring_view url() const;
     std::wstring_view fingerprint() const;
     bool copyLink(HWND owner) const;
     static void cleanStaleKeys();
@@ -32,7 +31,7 @@ public:
     bool publicBlocked() const { return blockedPublic; }
     bool strict() const;
     void decide(bool allow);
-    bool knownConnected() const;
+    bool connected() const;
 
 private:
     struct State;
