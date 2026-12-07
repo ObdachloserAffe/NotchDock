@@ -12,6 +12,15 @@ public:
     struct Line {
         double at;
         std::wstring text;
+        struct Cue {
+            size_t offset;
+            double at;
+        };
+        std::vector<Cue> cues;
+    };
+    struct Word {
+        size_t offset;
+        double at;
     };
     Lyrics();
     ~Lyrics();
@@ -25,6 +34,7 @@ public:
     Status status() const { return currentStatus; }
     const std::vector<Line>& lines() const { return currentLines; }
     static std::vector<Line> parse(std::wstring_view text);
+    static std::vector<Word> timeWords(const Line& line, double nextAt);
 
 private:
     struct State;

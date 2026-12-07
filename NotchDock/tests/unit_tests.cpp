@@ -402,6 +402,35 @@ TEST_CASE("LRC parser skips invalid timestamps and retains an empty timed line")
     CHECK(lines.front().text.empty());
 }
 
+TEST_CASE("Enhanced LRC preserves explicit word timing and visible text") {
+    const auto lines = Lyrics::parse(
+        L"[00:10][00:30]<00:10.20>One two <00:11.20>three<00:12.00>\n"
+        L"[00:40]Keep <literal> text");
+    REQUIRE(lines.size() == 3);
+    CHECK(lines[0].text == L"One two three");
+    CHECK(lines[2].text == L"Keep <literal> text");
+    for (size_t i = 0; i < 2; ++i) {
+        const auto words = Lyrics::timeWords(lines[i], lines[i].at + 8.0);
+        REQUIRE(words.size() == 3);
+        CHECK(words[0].at == doctest::Approx(lines[i].at + 0.20));
+        CHECK(words[1].at == doctest::Approx(lines[i].at + 0.70));
+        CHECK(words[2].at == doctest::Approx(lines[i].at + 1.20));
+        CHECK(words[2].offset == 8);
+    }
+}
+
+TEST_CASE("Plain LRC estimates words without stretching across an instrumental gap") {
+    const auto lines = Lyrics::parse(L"[00:10] One  two three\n[00:30]");
+    REQUIRE(lines.size() == 2);
+    const auto words = Lyrics::timeWords(lines[0], lines[1].at);
+    REQUIRE(words.size() == 3);
+    CHECK(words[0].offset == 1);
+    CHECK(words[1].offset == 6);
+    CHECK(words[0].at == doctest::Approx(10));
+    CHECK(words[2].at == doctest::Approx(10 + 2.0 * 5.65 / 3.0));
+    CHECK(Lyrics::timeWords(lines[1], 40).empty());
+}
+
 TEST_CASE("QR byte encoding is deterministic and respects version 3-L capacity") {
     const auto matrix = PhoneShare::encode("http://192.168.1.1/test");
     CHECK(matrix == PhoneShare::encode("http://192.168.1.1/test"));

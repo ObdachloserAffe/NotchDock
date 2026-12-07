@@ -5,6 +5,7 @@
 
 #include "phone_share.h"
 #include "phone_devices.h"
+#include "phone_web.h"
 #include "phone_security.h"
 #include "diagnostics.h"
 #include "transfer_address.h"
@@ -99,6 +100,22 @@ std::string escapeHtml(std::string_view text) {
         }
     }
     return result;
+}
+
+std::string fileSizeLabel(uint64_t bytes) {
+    constexpr std::string_view units[]{"B", "KiB", "MiB", "GiB", "TiB"};
+    double size = static_cast<double>(bytes);
+    size_t unit = 0;
+    while (size >= 1024 && unit + 1 < std::size(units)) {
+        size /= 1024;
+        ++unit;
+    }
+    const auto tenths = static_cast<uint64_t>(size * 10 + 0.5);
+    auto label = std::to_string(tenths / 10);
+    if (tenths % 10) label += ',' + std::to_string(tenths % 10);
+    label += ' ';
+    label += units[unit];
+    return label;
 }
 
 std::wstring receiveDirectory(const std::wstring& custom) {
@@ -219,6 +236,7 @@ struct PhoneShare::State {
     std::vector<File> files;
     HWND owner{};
     std::wstring receiveFolder;
+    bool customDestination{};
     std::mutex receivedLock;
     std::mutex connectionLock;
     SOCKET connection{INVALID_SOCKET};
@@ -350,12 +368,12 @@ struct PhoneShare::State {
 
     void upload(transfer_tls::Stream& stream, const transfer_request::Request& request, std::stop_token stop) {
         const auto reply = [&](std::string_view status) {
-            std::string_view message = "Ungueltiger oder abgebrochener Upload.";
+            std::string_view message = "Ung\xC3\xBCltiger oder abgebrochener Upload.";
             if (status.starts_with("413")) message = "Upload-Limit dieser Sitzung erreicht.";
             if (status.starts_with("415")) message = "Dateityp aus Sicherheitsgr\xC3\xBCnden nicht erlaubt";
-            if (status.starts_with("503")) message = "Der Empfangsordner ist nicht verfuegbar.";
+            if (status.starts_with("503")) message = "Der Empfangsordner ist nicht verf\xC3\xBCgbar.";
             if (status.starts_with("507")) message = "Datei konnte nicht gespeichert werden.";
-            if (status.starts_with("422")) message = "Herkunftsschutz nicht verfuegbar. Datei verworfen.";
+            if (status.starts_with("422")) message = "Datei konnte nicht mit Herkunftsschutz gespeichert werden.";
             if (status.starts_with("500")) message = "Interner Fehler beim Speichern.";
             if (status.starts_with("201")) message = "Datei gespeichert und mit Herkunftsschutz markiert.";
             this->reply(stream, status, message, stop);
@@ -598,23 +616,19 @@ struct PhoneShare::State {
         if (url == path || url == path + "/") {
             const auto nonce = token();
             if (nonce.empty()) return reply(stream, "503 Service Unavailable", "Freigabe nicht verfuegbar.", stop);
-            std::string body = "<!doctype html><html lang=de><meta charset=utf-8>"
-                "<meta name=viewport content=\"width=device-width, initial-scale=1\">"
-                "<title>NotchDock</title><style>body{background:#111;color:#fff;"
-                "font:16px system-ui;margin:24px}a{display:block;background:#222;color:#fff;"
-                "padding:14px;margin:8px 0;border-radius:10px;overflow-wrap:anywhere}</style>"
-                "<h1>Handy-Transfer</h1><p>Nur im vertrauenswuerdigen lokalen Netz verwenden. "
-                "Die Browserwarnung ist erwartbar: NotchDock nutzt ein eigenes, nur f&uuml;r diese Sitzung erzeugtes Zertifikat.</p>";
+            std::string body(phone_web::pageStart);
+            body += authorized ? "<p class=muted>Verbunden mit deinem PC</p></header>" : "</header>";
             if (!authorized) {
                 const bool remembering = !strictMode && phone_devices::preferences().remember;
                 const auto digits = std::to_string(phone_security::limits(strictMode).digits);
-                body += "<h2>Browser koppeln</h2><p>Gib den Code aus NotchDock ein.</p>"
-                    "<form><input aria-label=Kopplungscode inputmode=numeric autocomplete=off "
+                body += "<section class=card><h2>Browser koppeln</h2>"
+                    "<form><label for=pin>Kopplungscode aus NotchDock</label>"
+                    "<input id=pin class=pin inputmode=numeric autocomplete=off "
                     "pattern='[0-9]{" + digits + "}' maxlength=" + digits + " required> <button>Koppeln</button>";
                 if (remembering)
-                    body += "<p><label><input type=checkbox id=remember> Dieses Ger&auml;t merken</label></p>";
+                    body += "<label class=check><input type=checkbox id=remember> Dieses Ger&auml;t merken</label>";
                 body += "</form>"
-                    "<p role=status aria-live=polite></p>"
+                    "<p class=banner role=status aria-live=polite></p></section>"
                     "<script nonce=\"" + nonce + "\">"
                     "const form=document.querySelector('form'),button=form.querySelector('button'),"
                     "status=document.querySelector('[role=status]'),opt=document.querySelector('#remember'),"
@@ -635,31 +649,40 @@ struct PhoneShare::State {
                     "if(value&&/^[0-9a-f]{64}$/.test(value)){status.textContent='Bekanntes Ger\\u00e4t wird gepr\\u00fcft.';"
                     "pair('device',{'X-NotchDock-Device':value});}}</script>";
             } else {
-                body += "<h2>An PC senden</h2>";
-                if (receiveFolder.empty()) body += "<p>Der Empfangsordner am PC ist nicht verfuegbar.</p>";
-                else body += "<p>Ziel am PC: " + escapeHtml(utf8(receiveFolder)) +
-                    ". Der Ordner kann synchronisiert werden. Dateien ohne Windows-Herkunftsmarkierung werden verworfen.</p>";
-                body += std::string("<form><input type=file ") + (strictMode ? "" : "multiple ") +
-                    "required> <button>Senden</button></form>"
-                    "<p role=status aria-live=polite></p><h2>Vom PC herunterladen</h2>";
-                if (files.empty()) body += "<p>Keine Dateien vom PC freigegeben.</p>";
-                for (size_t i = 0; i < files.size(); ++i) {
-                    body += "<a download href=\"" + path + "/" + std::to_string(i) + "\">" +
-                        escapeHtml(files[i].name) + "</a>";
+                body += "<section class=card><h2>An PC senden</h2>";
+                if (receiveFolder.empty()) {
+                    body += "<p class=\"empty muted\">Empfang am PC nicht verf&uuml;gbar.</p></section>";
+                } else {
+                    body += customDestination
+                        ? "<small class=target>Ziel: Gew&auml;hlter Ordner / Eingang</small>"
+                        : "<small class=target>Ziel: Downloads\\NotchDock\\Eingang</small>";
+                    body += "<form id=upload data-upload=\"" + path + "/upload\">"
+                        "<input id=upload-files class=file-input type=file ";
+                    if (!strictMode) body += "multiple ";
+                    body += "required>";
+                    body += phone_web::picker;
+                    body += "<script nonce=\"" + nonce + "\">";
+                    body += phone_web::uploadScript;
+                    body += "</script>";
                 }
-                body += "<script nonce=\"" + nonce + "\">"
-                    "const form=document.querySelector('form'),input=form.querySelector('input'),"
-                    "button=form.querySelector('button'),status=document.querySelector('[role=status]');"
-                    "form.onsubmit=async e=>{e.preventDefault();button.disabled=input.disabled=true;"
-                    "let ok=0;const errors=[];for(const file of input.files){try{"
-                    "status.textContent='Sende '+file.name;"
-                    "const res=await fetch('" + path + "/upload',{method:'POST',body:file,"
-                    "headers:{'X-NotchDock-Filename':encodeURIComponent(file.name)}});"
-                    "if(res.ok)ok++;else errors.push(file.name+': '+await res.text());"
-                    "}catch{errors.push(file.name+': Verbindung abgebrochen.');}}"
-                    "status.textContent=ok+' gesendet. '+errors.join(' ');"
-                    "input.value='';button.disabled=input.disabled=false;};</script>";
+                body += "<section class=card><h2>Vom PC herunterladen</h2>";
+                if (files.empty()) body += "<p class=\"empty muted\">Aktuell keine Dateien vom PC freigegeben.</p>";
+                else body += "<ul class=files>";
+                for (size_t i = 0; i < files.size(); ++i) {
+                    const auto name = escapeHtml(files[i].name);
+                    body += "<li class=file><span class=file-info><span class=file-name>" +
+                        name + "</span><small class=file-size>" +
+                        fileSizeLabel(files[i].size) + "</small></span><a class=download download aria-label=\"Herunterladen: " +
+                        name + "\" href=\"" +
+                        path + "/" + std::to_string(i) + "\">Laden</a></li>";
+                }
+                if (!files.empty()) body += "</ul>";
+                body += "</section>";
             }
+            body += "<details><summary>Zur Verbindung</summary>"
+                "<p>Nur in vertrauensw&uuml;rdigen Netzen verwenden. "
+                "Vergleiche bei einer Zertifikatwarnung den Fingerabdruck mit NotchDock.</p>"
+                "</details></main></body></html>";
             stream.write( headers("200 OK", "text/html; charset=utf-8", body.size()) +
                 "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
                 "frame-ancestors 'none'; form-action 'none'; connect-src 'self'; script-src 'nonce-" + nonce +
@@ -838,6 +861,7 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
     }
     auto pending = std::make_unique<State>();
     pending->owner = owner;
+    pending->customDestination = !receiveFolder.empty();
     WSADATA winsock{};
     pending->winsock = WSAStartup(MAKEWORD(2, 2), &winsock) == 0;
     pending->address = localAddress();

@@ -22,7 +22,8 @@ using namespace Windows::Storage::Streams;
 using Manager = GlobalSystemMediaTransportControlsSessionManager;
 using Session = GlobalSystemMediaTransportControlsSession;
 using Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
-constexpr auto coverRetryDelay = std::chrono::milliseconds{750};
+constexpr std::chrono::milliseconds coverRetryDelays[]{std::chrono::milliseconds{400},
+    std::chrono::milliseconds{900}, std::chrono::milliseconds{1800}};
 
 void mediaError(std::uint32_t code = E_FAIL) {
     diagnostics::log(diagnostics::Event::MediaOperation, diagnostics::Domain::HResult, code);
@@ -64,10 +65,14 @@ struct Media::State {
     std::shared_ptr<const Cover> artwork;
     std::wstring title;
     std::wstring artist;
+    std::wstring album;
     uint64_t sessionId{};
     uint64_t trackId{};
+    uint64_t propertiesId{};
     uint64_t coverId{};
+    size_t thumbnailAttempt{};
     bool requestedCover{};
+    bool requestingTrack{};
     bool expanded{};
     bool active{};
     bool isPlaying{};
@@ -108,6 +113,8 @@ struct Media::State {
         session = current;
         const auto id = ++sessionId;
         ++trackId;
+        ++propertiesId;
+        requestingTrack = false;
         clearTrack();
         start = end = 0;
         active = isPlaying = previous = toggle = next = seek = false;
@@ -160,6 +167,7 @@ struct Media::State {
     void clearTrack() {
         title.clear();
         artist.clear();
+        album.clear();
         thumbnail = nullptr;
         artwork.reset();
         requestedCover = false;
@@ -167,35 +175,67 @@ struct Media::State {
     }
 
     void refreshTrack() {
-        clearTrack();
-        requestTrack(inbox, session, ++trackId);
+        if (!session) return;
+        requestTrack(inbox, session, ++propertiesId);
+        requestingTrack = true;
     }
 
     static fire_and_forget requestTrack(std::shared_ptr<Inbox> target, Session source,
-                                        uint64_t id) {
+                                        uint64_t id, size_t attempt = 0) {
+        std::wstring title, artist, album;
+        IRandomAccessStreamReference image{nullptr};
+        bool hasProperties = false;
         try {
             co_await resume_background();
-            for (int attempt = 0; attempt < 2; ++attempt) {
-                const auto properties = co_await source.TryGetMediaPropertiesAsync();
-                const auto image = properties ? properties.Thumbnail() : nullptr;
-                target->post([id, properties, image](State& self) {
-                    if (id != self.trackId || !properties) return;
-                    self.title = properties.Title().c_str();
-                    self.artist = properties.Artist().c_str();
-                    self.thumbnail = image;
-                    self.loadCover();
-                });
-                if (image || attempt == 1) break;
-                co_await resume_after(coverRetryDelay);
+            if (attempt) co_await resume_after(coverRetryDelays[attempt - 1]);
+            if (const auto properties = co_await source.TryGetMediaPropertiesAsync()) {
+                title = properties.Title().c_str();
+                artist = properties.Artist().c_str();
+                album = properties.AlbumTitle().c_str();
+                hasProperties = true;
+                image = properties.Thumbnail();
             }
         } catch (const hresult_error& error) { mediaError(error.code()); }
         catch (...) { mediaError(); }
+        target->post([id, attempt, hasProperties, title = std::move(title), artist = std::move(artist),
+                      album = std::move(album), image](State& self) {
+            if (id != self.propertiesId) return;
+            self.requestingTrack = false;
+            if (hasProperties) {
+                if (title != self.title || artist != self.artist || album != self.album) {
+                    self.clearTrack();
+                    ++self.trackId;
+                    self.title = title;
+                    self.artist = artist;
+                    self.album = album;
+                }
+                if (image && !self.artwork) {
+                    self.thumbnail = image;
+                    self.thumbnailAttempt = attempt;
+                    self.loadCover();
+                    return;
+                }
+            }
+            if (!hasProperties && attempt == std::size(coverRetryDelays) &&
+                (!self.title.empty() || !self.artist.empty() || self.artwork)) {
+                self.clearTrack();
+                ++self.trackId;
+            } else if (!hasProperties || (!self.artwork && !self.requestedCover)) {
+                self.retryTrack(attempt);
+            }
+        });
+    }
+
+    void retryTrack(size_t attempt) {
+        if (attempt >= std::size(coverRetryDelays) || requestingTrack || !session) return;
+        requestingTrack = true;
+        requestTrack(inbox, session, propertiesId, attempt + 1);
     }
 
     void loadCover() {
-        if ((!expanded && !active) || !thumbnail || requestedCover) return;
+        if ((!expanded && !active) || !thumbnail || requestedCover || artwork) return;
         requestedCover = true;
-        decodeCover(inbox, thumbnail, ++coverId);
+        decodeCover(inbox, thumbnail, ++coverId, propertiesId, thumbnailAttempt);
     }
 
     void syncCover() {
@@ -204,20 +244,20 @@ struct Media::State {
         } else if (requestedCover) {
             ++coverId;
             requestedCover = false;
-            artwork.reset();
+            // Keep the decoded image for the current song and only cancel pending work.
         }
     }
 
     static fire_and_forget decodeCover(std::shared_ptr<Inbox> target,
                                       IRandomAccessStreamReference source, uint64_t id,
-                                      bool retry = true) {
+                                      uint64_t properties, size_t attempt) {
         try {
             co_await resume_background();
             const auto stream = co_await source.OpenReadAsync();
             const auto decoder = co_await BitmapDecoder::CreateAsync(stream);
             const auto width = decoder.PixelWidth();
             const auto height = decoder.PixelHeight();
-            if (!width || !height) co_return;
+            if (!width || !height) throw hresult_error(E_FAIL);
             const double scale = std::min(1.0, 192.0 / std::max(width, height));
             auto result = std::make_shared<Cover>();
             result->width = std::max(1u, static_cast<unsigned>(width * scale));
@@ -230,6 +270,8 @@ struct Media::State {
                 BitmapAlphaMode::Premultiplied, transform, ExifOrientationMode::IgnoreExifOrientation,
                 ColorManagementMode::ColorManageToSRgb);
             const auto bytes = data.DetachPixelData();
+            if (bytes.size() != static_cast<size_t>(result->width) * result->height * 4)
+                throw hresult_error(E_FAIL);
             result->pixels.assign(bytes.begin(), bytes.end());
             target->post([id, result](State& self) {
                 if ((self.expanded || self.active) && id == self.coverId) self.artwork = result;
@@ -237,11 +279,15 @@ struct Media::State {
             co_return;
         } catch (const hresult_error& error) { mediaError(error.code()); }
         catch (...) { mediaError(); }
-        if (!retry) co_return;
-        co_await resume_after(coverRetryDelay);
-        target->post([id](State& self) {
-            if (id == self.coverId && (self.expanded || self.active) && self.thumbnail)
-                decodeCover(self.inbox, self.thumbnail, id, false);
+        target->post([id, properties, attempt, source](State& self) {
+            if (id != self.coverId) return;
+            self.requestedCover = false;
+            if (self.thumbnail != source) {
+                self.loadCover();
+                return;
+            }
+            self.thumbnail = nullptr;
+            if (self.expanded || self.active) self.retryTrack(properties == self.propertiesId ? attempt : 0);
         });
     }
 
@@ -345,8 +391,10 @@ void Media::receive() {
 }
 
 void Media::setExpanded(bool expanded) {
+    const bool opening = expanded && !state->expanded;
     state->expanded = expanded;
     state->syncCover();
+    if (opening && !state->artwork && !state->thumbnail && !state->requestingTrack) state->refreshTrack();
 }
 
 void Media::command(Action action, double fraction) {

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cwchar>
+#include <iterator>
 #include <string_view>
 #include <utility>
 
@@ -71,6 +72,8 @@ constexpr UINT recorderMessage = WM_APP + 8;
 constexpr UINT cameraMessage = WM_APP + 9;
 constexpr UINT appearanceMessage = WM_APP + 10;
 constexpr UINT raiseIslandMessage = WM_APP + 4;
+constexpr UINT clockOrderMessage = WM_APP + 40;
+constexpr wchar_t desktopClockClass[] = L"NotchDock.DesktopClock";
 constexpr UINT redrawDesktopMessage = WM_APP + 5;
 constexpr int expandedWidth = 460;
 constexpr int expandedHeight = 174;
@@ -78,7 +81,7 @@ constexpr int phoneWidth = 180;
 constexpr int phoneHeight = 348;
 constexpr int phoneInactiveHeight = 184;
 constexpr int lyricsWidth = 226;
-constexpr int lyricsHeight = 216;
+constexpr int lyricsHeight = 248;
 constexpr int cameraWidth = 208;
 constexpr int cameraHeight = 177;
 constexpr float phoneLeft = 444;
@@ -181,7 +184,6 @@ bool phoneActionAvailable(const PhoneShare& share, PhoneAction action) {
 }
 constexpr auto closePhone = D2D1_RECT_F{608, 8, 632, 30};
 constexpr auto lyricsButton = D2D1_RECT_F{367, 7, 432, 32};
-constexpr auto closeLyrics = D2D1_RECT_F{652, 10, 676, 33};
 constexpr auto retryLyrics = D2D1_RECT_F{456, 139, 572, 164};
 constexpr auto olderFiles = D2D1_RECT_F{346, 41, 371, 65};
 constexpr auto newerFiles = D2D1_RECT_F{375, 41, 400, 65};
@@ -248,6 +250,13 @@ public:
     ~Surface() { reset(); }
     DWORD errorCode() const { return drawError; }
     void discardRenderResources() { reset(); }
+    bool lyricsAnimating(Clock::time_point now) const {
+        return lyricScroll.active(now) || lyricPulse || lyricWordMotion;
+    }
+    void finishLyricsAnimation() {
+        lyricScroll.finish();
+        lyricPulse = lyricWordMotion = false;
+    }
 
     bool refreshGlass(unsigned dpi) {
         if (!liveGlass.update(glassBounds, dpi)) return false;
@@ -276,7 +285,9 @@ public:
                SUCCEEDED(phoneFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER)) &&
                makeFormat(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, lyricFormat) &&
                SUCCEEDED(lyricFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)) &&
+               makeFormat(9.0f, DWRITE_FONT_WEIGHT_NORMAL, lyricSourceFormat) &&
                makeNotchOutline(expandedWidth, expandedHeight, 14, 16, 32, expandedOutline) &&
+               makeNotchOutline(expandedWidth + lyricsWidth, lyricsHeight, 14, 16, 32, lyricsOutline) &&
                makeNotchOutline(156, 32, 7, 9, 13, compactOutline) &&
                makeTriangle(centerX(previousButton) + 1, -1, previousIcon) &&
                makeTriangle(centerX(toggleButton) + 1, 1, playIcon) &&
@@ -294,6 +305,11 @@ public:
               ScreenRecorder::Status recording, bool callOpen, const CallDevices& call,
               std::optional<CallDevices::Kind> chooser, size_t firstDevice, bool cameraOpen,
               const Appearance& appearance) {
+        if (!lyricsOpen || expansion != 1.0) {
+            activeLyric.reset();
+            lyricScroll.reset(0);
+            lyricPulse = lyricWordMotion = false;
+        }
         drawError = ERROR_GEN_FAILURE;
         if (capacity.cx > width || capacity.cy > height) {
             if (!allocate({std::max(capacity.cx, width), std::max(capacity.cy, height)})) {
@@ -324,8 +340,13 @@ public:
             appearance.musicBackground == Appearance::MusicBackground::Album
             ? albumBackdrop(background, media.cover()) : nullptr;
         brush->SetColor(D2D1::ColorF(background));
+        const bool fullLyrics = lyricsOpen && size.cx == std::lround((expandedWidth + lyricsWidth) * scale) &&
+            size.cy == std::lround(lyricsHeight * scale);
+        const bool musicRail = showMusic && size.cx > std::lround(expandedWidth * scale);
         const auto outline = appearance.shape == Appearance::Shape::Notch ?
-            expansion == 1.0 ? expandedOutline.Get() : expansion == 0.0 ? compactOutline.Get() : nullptr
+            fullLyrics && expansion == 1.0 ? lyricsOutline.Get() :
+            expansion == 1.0 && !musicRail ? expandedOutline.Get() :
+            expansion == 0.0 ? compactOutline.Get() : nullptr
             : nullptr;
         const bool glass = appearance.surface == Appearance::Surface::Glass;
         glassBounds = {position.x, position.y, position.x + size.cx, position.y + size.cy};
@@ -390,7 +411,7 @@ public:
             drawMedia(media, expansion, scrub, hover, appearance);
             if (expansion == 1.0) {
                 if (volume.available()) drawVolume(volume);
-                if (media.available()) label(lyricsButton, L"Songtext", true, lyricsOpen);
+                if (media.available() || lyricsOpen) label(lyricsButton, L"Songtext", true, lyricsOpen);
                 if (lyricsOpen) drawLyrics(lyrics, media, scrub);
             }
         }
@@ -1334,18 +1355,19 @@ private:
     }
 
     void drawLyrics(const Lyrics& lyrics, const Media& media, std::optional<double> scrub) {
-        const auto panel = D2D1::RoundedRect(
-            {444, 5, expandedWidth + lyricsWidth - 1.0f, lyricsHeight - 1.0f}, 12, 12);
-        brush->SetColor(D2D1::ColorF(palette::background));
-        target->FillRoundedRectangle(panel, brush.Get());
-        brush->SetColor(D2D1::ColorF(palette::border));
-        target->DrawRoundedRectangle(panel, brush.Get());
-        text(L"Songtext", titleFormat.Get(), {456, 12, 630, 34}, palette::foreground);
-        label(closeLyrics, L"\u00D7", true);
-        text(L"Songtexte per HTTPS von LRCLIB", detailFormat.Get(), {456, 194, 674, 209}, palette::muted);
+        constexpr float top = 19, bottom = lyricsHeight - 22.0f;
+        constexpr float left = 462, right = 659, gap = 13;
+        constexpr float center = (top + bottom) / 2;
+        constexpr std::wstring_view source = L"LRCLIB";
+        brush->SetColor(D2D1::ColorF(0xFFFFFF, 0.28f));
+        target->DrawText(source.data(), static_cast<UINT32>(source.size()), lyricSourceFormat.Get(),
+            {640, lyricsHeight - 20.0f, 675, lyricsHeight - 7.0f}, brush.Get());
         const auto position = media.progress();
         const auto& lines = lyrics.lines();
         if (lyrics.status() != Lyrics::Status::Ready || !position || lines.empty()) {
+            activeLyric.reset();
+            lyricScroll.reset(0);
+            lyricPulse = lyricWordMotion = false;
             const auto status = lyrics.status();
             const auto message = status == Lyrics::Status::Loading ? L"Songtext wird gesucht \u2026" :
                 status == Lyrics::Status::Retrying ? L"Verbindung unterbrochen. Neuer Versuch folgt." :
@@ -1361,19 +1383,146 @@ private:
         const auto next = std::ranges::upper_bound(lines, seconds, {}, &Lyrics::Line::at);
         const auto active = next == lines.begin() ? lines.size() :
             static_cast<size_t>(next - lines.begin() - 1);
-        const auto first = active != lines.size() && active > 0 ? active - 1 : 0;
-        for (size_t row = 0; row < 4 && first + row < lines.size(); ++row) {
-            const auto index = first + row;
-            const float y = 42 + 37.0f * static_cast<float>(row);
+        const auto now = Clock::now();
+        struct Row {
+            ComPtr<IDWriteTextLayout> layout;
+            float height{};
+            float scale{1};
+            float textTop{};
+        };
+        const auto measure = [&](size_t index) {
+            Row row;
+            const auto& line = lines[index].text;
+            if (line.find_first_not_of(L" \t\r\n\u00A0\u200B\uFEFF") == std::wstring::npos) return row;
+            if (FAILED(textFactory->CreateTextLayout(line.data(), static_cast<UINT32>(line.size()),
+                lyricFormat.Get(), right - left, 4096, row.layout.GetAddressOf()))) return Row{};
+            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0};
+            row.layout->SetTrimming(&trimming, nullptr);
+            row.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            row.layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             if (index == active) {
-                brush->SetColor(D2D1::ColorF(palette::selected));
-                target->FillRoundedRectangle(D2D1::RoundedRect({454, y, 674, y + 34}, 7, 7),
-                                             brush.Get());
+                const DWRITE_TEXT_RANGE range{0, static_cast<UINT32>(line.size())};
+                row.layout->SetFontSize(18.0f, range);
+                row.layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
             }
-            if (!lines[index].text.empty()) {
-                text(lines[index].text, lyricFormat.Get(), {462, y + 3, 666, y + 33},
-                     index == active ? palette::foreground : palette::secondary);
+            DWRITE_TEXT_METRICS metrics{};
+            if (FAILED(row.layout->GetMetrics(&metrics)) || metrics.height <= 0) return Row{};
+            row.scale = std::min(1.0f, (bottom - top - 4.0f) / metrics.height);
+            row.height = std::ceil(metrics.height * row.scale);
+            row.textTop = metrics.top;
+            return row;
+        };
+        const Row current = active < lines.size() ? measure(active) : Row{};
+        constexpr float pulseHeight = 12;
+        const float focusHeight = current.layout ? current.height : pulseHeight;
+        if (!activeLyric || lyricTrack != media.revision() || *activeLyric != active) {
+            BOOL animations{};
+            lyricMotionEnabled = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && animations;
+            if (lyricMotionEnabled && !scrub && activeLyric && lyricTrack == media.revision()) {
+                const auto previous = *activeLyric < lines.size() ? measure(*activeLyric) : Row{};
+                const float distance = std::min(62.0f, gap +
+                    (focusHeight + (previous.layout ? previous.height : pulseHeight)) / 2);
+                const bool forward = *activeLyric == lines.size() ||
+                    (active < lines.size() && active > *activeLyric);
+                const double offset = lyricScroll.value(now) + (forward ? distance : -distance);
+                const double room = std::max(0.0f, (bottom - top - focusHeight) / 2 - 2.0f);
+                lyricScroll.reset(std::clamp(offset, -room, room));
+                lyricScroll.moveTo(0, now, std::chrono::milliseconds(240));
+            } else {
+                lyricScroll.reset(0);
             }
+            activeLyric = active;
+            lyricTrack = media.revision();
+            lyricWords = current.layout ? Lyrics::timeWords(lines[active],
+                next != lines.end() ? next->at : media.durationSeconds()) : std::vector<Lyrics::Word>{};
+        }
+        lyricPulse = !current.layout && lyricMotionEnabled && media.playing() && !scrub;
+        constexpr double wordFade = 0.12;
+        lyricWordMotion = current.layout && !lyricWords.empty() && media.advancing() && !scrub &&
+            (seconds < lyricWords.back().at + wordFade);
+        const auto upcoming = std::ranges::upper_bound(lyricWords, seconds, {}, &Lyrics::Word::at);
+        const auto word = upcoming == lyricWords.begin() ? lyricWords.end() : std::prev(upcoming);
+        float emphasis = 1.0f;
+        if (word != lyricWords.end()) {
+            const double fadeTime = upcoming == lyricWords.end() ? wordFade :
+                std::min(wordFade, upcoming->at - word->at);
+            if (lyricMotionEnabled && fadeTime > 0) {
+                const auto t = static_cast<float>(std::clamp((seconds - word->at) / fadeTime, 0.0, 1.0));
+                emphasis = t * t * (3 - 2 * t);
+            }
+        }
+        const float focusY = center + static_cast<float>(lyricScroll.value(now)) - focusHeight / 2;
+        const auto drawRow = [&](const Row& row, float y, float opacity, bool focused) {
+            if (y < top || y + row.height > bottom) return;
+            const float edge = std::clamp(std::min(y - top, bottom - (y + row.height)) / 32.0f, 0.0f, 1.0f);
+            const float fade = edge * edge * (3 - 2 * edge);
+            const auto renderText = [&](D2D1_POINT_2F origin) {
+                target->DrawTextLayout(origin, row.layout.Get(), brush.Get());
+            };
+            D2D1_MATRIX_3X2_F transform{};
+            D2D1_POINT_2F origin{left, y - row.textTop};
+            if (row.scale != 1) {
+                target->GetTransform(&transform);
+                target->SetTransform(D2D1::Matrix3x2F::Scale(row.scale, row.scale) *
+                    D2D1::Matrix3x2F::Translation(left, y - row.textTop * row.scale) * transform);
+                origin = {0, 0};
+            }
+            if (focused) {
+                const auto length = static_cast<UINT32>(lines[active].text.size());
+                const auto upcomingOffset = upcoming == lyricWords.end() ? length : static_cast<UINT32>(upcoming->offset);
+                const auto applyWordColors = [&](float dim, float bright, float emerging) {
+                    lyricDimBrush->SetOpacity(dim);
+                    lyricWordBrush->SetOpacity(emerging);
+                    brush->SetColor(D2D1::ColorF(0xFFFFFF, bright));
+                    if (upcomingOffset < length)
+                        row.layout->SetDrawingEffect(lyricDimBrush.Get(), {upcomingOffset, length - upcomingOffset});
+                    if (word != lyricWords.end()) {
+                        const auto offset = static_cast<UINT32>(word->offset);
+                        row.layout->SetDrawingEffect(lyricWordBrush.Get(), {offset, upcomingOffset - offset});
+                    }
+                };
+                constexpr float waiting = 0.55f;
+                constexpr float glow = 0.075f;
+                applyWordColors(0, glow, glow * emphasis);
+                for (const auto offset : {D2D1::Point2F(-1.25f, 0), D2D1::Point2F(1.25f, 0),
+                                         D2D1::Point2F(0, -1.25f), D2D1::Point2F(0, 1.25f)}) {
+                    renderText({origin.x + offset.x, origin.y + offset.y});
+                }
+                applyWordColors(waiting, 1, std::lerp(waiting, 1.0f, emphasis));
+            } else {
+                brush->SetColor(D2D1::ColorF(0xFFFFFF, opacity * fade));
+            }
+            renderText(origin);
+            if (row.scale != 1) target->SetTransform(transform);
+        };
+        float y = focusY - gap;
+        for (size_t index = active < lines.size() ? active : 0; index > 0 && y > top;) {
+            const auto row = measure(--index);
+            if (!row.layout) continue;
+            y -= row.height;
+            if (y < top) break;
+            drawRow(row, y, 0.30f, false);
+            y -= gap;
+        }
+        if (current.layout) {
+            drawRow(current, focusY, 1.0f, true);
+        } else {
+            const double elapsed = std::chrono::duration<double>(now.time_since_epoch()).count();
+            for (float i : {0.0f, 1.0f, 2.0f}) {
+                const float wave = lyricPulse ? static_cast<float>(std::cos(elapsed * 3.2 - i * 0.95)) : 0;
+                brush->SetColor(D2D1::ColorF(0xFFFFFF, 0.32f + 0.12f * wave));
+                const float radius = 2.4f + 0.35f * wave;
+                target->FillEllipse(D2D1::Ellipse({left + 4 + 11 * i, focusY + pulseHeight / 2}, radius, radius),
+                    brush.Get());
+            }
+        }
+        y = focusY + focusHeight + gap;
+        for (auto line = next; line != lines.end() && y < bottom; ++line) {
+            const auto row = measure(static_cast<size_t>(line - lines.begin()));
+            if (!row.layout) continue;
+            if (y + row.height > bottom) break;
+            drawRow(row, y, 0.55f, false);
+            y += row.height + gap;
         }
     }
 
@@ -1449,14 +1598,15 @@ private:
         const auto cover = media.cover();
         if (cover != bitmapSource) {
             coverBitmap.Reset();
-            bitmapSource = cover;
+            bitmapSource.reset();
             visualizerAccent = cover ? compactCoverAccent(*cover) : std::nullopt;
             if (cover) {
                 const auto properties = D2D1::BitmapProperties(
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
                     96, 96);
-                target->CreateBitmap(D2D1::SizeU(cover->width, cover->height),
-                    cover->pixels.data(), cover->width * 4, properties, coverBitmap.GetAddressOf());
+                if (SUCCEEDED(target->CreateBitmap(D2D1::SizeU(cover->width, cover->height),
+                    cover->pixels.data(), cover->width * 4, properties, coverBitmap.GetAddressOf())))
+                    bitmapSource = cover;
             }
         }
         if (!media.available()) {
@@ -1644,7 +1794,9 @@ private:
         if (FAILED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), properties,
                                                        target.GetAddressOf())) ||
             FAILED(target->CreateSolidColorBrush(D2D1::ColorF(palette::background),
-                                                 brush.GetAddressOf()))) {
+                                                 brush.GetAddressOf())) ||
+            FAILED(target->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF), lyricDimBrush.GetAddressOf())) ||
+            FAILED(target->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF), lyricWordBrush.GetAddressOf()))) {
             return false;
         }
 
@@ -1682,6 +1834,8 @@ private:
         cameraImage.reset();
         for (auto& icon : launcherIcons) icon.bitmap.Reset();
         for (auto& item : clipboardBitmaps) item = {};
+        lyricWordBrush.Reset();
+        lyricDimBrush.Reset();
         brush.Reset();
         contentLayer.Reset();
         target.Reset();
@@ -1701,12 +1855,21 @@ private:
     ComPtr<ID2D1PathGeometry> playIcon;
     ComPtr<ID2D1PathGeometry> nextIcon;
     ComPtr<ID2D1PathGeometry> expandedOutline;
+    ComPtr<ID2D1PathGeometry> lyricsOutline;
     ComPtr<ID2D1PathGeometry> compactOutline;
     ComPtr<IDWriteFactory> textFactory;
     ComPtr<IDWriteTextFormat> titleFormat;
     ComPtr<IDWriteTextFormat> trackFormat;
     ComPtr<IDWriteTextFormat> artistFormat;
     ComPtr<IDWriteTextFormat> lyricFormat;
+    ComPtr<IDWriteTextFormat> lyricSourceFormat;
+    std::optional<size_t> activeLyric;
+    uint64_t lyricTrack{};
+    ui_motion::Tween lyricScroll;
+    bool lyricPulse{}, lyricMotionEnabled{}, lyricWordMotion{};
+    std::vector<Lyrics::Word> lyricWords;
+    ComPtr<ID2D1SolidColorBrush> lyricDimBrush;
+    ComPtr<ID2D1SolidColorBrush> lyricWordBrush;
     ComPtr<IDWriteTextFormat> detailFormat;
     ComPtr<IDWriteTextFormat> phoneFormat;
     struct ClipboardBitmap {
@@ -1952,12 +2115,11 @@ private:
 
     void closeDesktopClock() {
         KillTimer(hwnd, desktopClockTimer);
+        if (const auto hook = std::exchange(clockOrderHook, nullptr)) UnhookWinEvent(hook);
         if (const auto window = std::exchange(desktopClock, nullptr)) DestroyWindow(window);
     }
 
-    void lowerDesktopClock() {
-        if (!desktopClock) return;
-        // Keep the clock above Explorer's desktop surface and below application windows.
+    static HWND desktopClockAnchor(HWND clock) {
         HWND desktop = GetShellWindow();
         if (!desktop || !FindWindowExW(desktop, nullptr, L"SHELLDLL_DefView", nullptr)) {
             for (HWND worker = nullptr; (worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr));) {
@@ -1967,10 +2129,48 @@ private:
                 }
             }
         }
-        const HWND above = desktop ? GetWindow(desktop, GW_HWNDPREV) : nullptr;
-        if (above == desktopClock) return;
-        const bool normalBand = above && !(GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST);
-        SetWindowPos(desktopClock, normalBand ? above : HWND_BOTTOM, 0, 0, 0, 0,
+        if (!desktop || !IsWindowVisible(desktop)) return HWND_BOTTOM;
+        // Explorer's desktop may cover a literal HWND_BOTTOM. Only use its
+        // upper edge if every visible application is already above that edge.
+        for (HWND window = GetWindow(desktop, GW_HWNDNEXT); window; window = GetWindow(window, GW_HWNDNEXT)) {
+            if (window == clock || window == GetShellWindow() || !IsWindowVisible(window) || IsIconic(window)) continue;
+            DWORD cloaked{};
+            if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) continue;
+            return HWND_BOTTOM;
+        }
+        HWND above = GetWindow(desktop, GW_HWNDPREV);
+        if (above == clock) above = GetWindow(clock, GW_HWNDPREV);
+        return above && !(GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST) ? above : HWND_BOTTOM;
+    }
+
+    static LRESULT CALLBACK desktopClockProcedure(HWND clock, UINT message, WPARAM wp, LPARAM lp) {
+        switch (message) {
+        case WM_WINDOWPOSCHANGING: {
+            auto& position = *reinterpret_cast<WINDOWPOS*>(lp);
+            position.flags |= SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            if (!(position.flags & SWP_NOZORDER)) position.hwndInsertAfter = desktopClockAnchor(clock);
+            break;
+        }
+        case WM_NCHITTEST: return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        }
+        return DefWindowProcW(clock, message, wp, lp);
+    }
+
+    static void CALLBACK desktopOrderChanged(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG child, DWORD, DWORD) {
+        if (foregroundTarget && window && object == OBJID_WINDOW && child == CHILDID_SELF &&
+            GetAncestor(window, GA_ROOT) == window) {
+            PostMessageW(foregroundTarget, clockOrderMessage, 0, 0);
+        }
+    }
+
+    void lowerDesktopClock() {
+        if (!desktopClock) return;
+        const auto insertAfter = desktopClockAnchor(desktopClock);
+        const bool topmost = (GetWindowLongPtrW(desktopClock, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (!topmost && (insertAfter == HWND_BOTTOM ? !GetWindow(desktopClock, GW_HWNDNEXT) :
+                                                     GetWindow(desktopClock, GW_HWNDPREV) == insertAfter)) return;
+        SetWindowPos(desktopClock, insertAfter, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
@@ -1999,14 +2199,21 @@ private:
         if (desktopClock) return;
         if (!desktopReady) desktopReady = desktopSurface.initialize();
         if (!desktopReady) return;
+        WNDCLASSW definition{};
+        definition.hInstance = appInstance;
+        definition.lpfnWndProc = desktopClockProcedure;
+        definition.lpszClassName = desktopClockClass;
+        if (!RegisterClassW(&definition) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
         const auto monitor = primaryMonitor();
         desktopClock = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            L"STATIC", L"NotchDock Desktop-Uhr", WS_POPUP, monitor.left, monitor.top, 1, 1,
+            desktopClockClass, L"NotchDock Desktop-Uhr", WS_POPUP, monitor.left, monitor.top, 1, 1,
             nullptr, nullptr, appInstance, nullptr);
         refreshDesktopClock();
         if (desktopClock) {
             ShowWindow(desktopClock, SW_SHOWNOACTIVATE);
             lowerDesktopClock();
+            clockOrderHook = SetWinEventHook(EVENT_OBJECT_HIDE, EVENT_OBJECT_REORDER, nullptr,
+                desktopOrderChanged, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
     }
 
@@ -2252,6 +2459,7 @@ private:
     bool motionActive() const {
         const auto now = Clock::now();
         return progress != goal || railMotion.active(now) || heightMotion.active(now) ||
+            (lyricsOpen && mediaExpanded && fullyOpen() && surface.lyricsAnimating(now)) ||
             tabMotion.active(now) || std::ranges::any_of(hoverMotion, [now](const auto& motion) {
                 return motion.active(now);
             });
@@ -2270,6 +2478,7 @@ private:
             railMotion.finish();
             heightMotion.finish();
             tabMotion.finish();
+            surface.finishLyricsAnimation();
             for (auto& motion : hoverMotion) motion.finish();
             tick();
         }
@@ -2498,9 +2707,8 @@ private:
         const auto point = mousePoint(lp);
         if (message == WM_LBUTTONDOWN) {
             const bool lyricsHit = mediaExpanded &&
-                ((media.available() && contains(lyricsButton, point.x, point.y)) ||
-                 (lyricsOpen && (contains(closeLyrics, point.x, point.y) ||
-                    (lyrics.status() == Lyrics::Status::Unavailable && contains(retryLyrics, point.x, point.y)))));
+                (((media.available() || lyricsOpen) && contains(lyricsButton, point.x, point.y)) ||
+                 (lyricsOpen && lyrics.status() == Lyrics::Status::Unavailable && contains(retryLyrics, point.x, point.y)));
             if (!fullyOpen() || incoming ||
                 (!shelfOpen && !clipboardOpen && !widgetsOpen && !controlsOpen && !launcherOpen && !callOpen &&
                  !contains(shelfTab, point.x, point.y) &&
@@ -2530,8 +2738,7 @@ private:
         if (mediaExpanded && lyricsOpen && lyrics.status() == Lyrics::Status::Unavailable && clicked(retryLyrics)) {
             lyrics.allowRetry();
             lookupLyrics();
-        } else if (mediaExpanded && ((media.available() && clicked(lyricsButton)) ||
-                              (lyricsOpen && clicked(closeLyrics)))) {
+        } else if (mediaExpanded && (media.available() || lyricsOpen) && clicked(lyricsButton)) {
             lyricsOpen = !lyricsOpen;
             if (lyricsOpen) lookupLyrics();
             else lyrics.pause();
@@ -3197,6 +3404,10 @@ private:
             raiseIsland();
             if (gameStripRunning) gameStrip.update(appInstance, hwnd);
             return 0;
+        case clockOrderMessage:
+        case WM_DWMCOMPOSITIONCHANGED:
+            lowerDesktopClock();
+            return 0;
         case redrawDesktopMessage:
             redrawDesktop();
             return 0;
@@ -3271,6 +3482,7 @@ private:
     std::optional<WidgetDrag> widgetDrag;
     static inline HWND foregroundTarget{};
     HWINEVENTHOOK foregroundHook{};
+    HWINEVENTHOOK clockOrderHook{};
     Media media;
     CallDevices call;
     bool callOpen{};
