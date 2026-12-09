@@ -37,6 +37,17 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
 
+      - name: Run x64 Release unit tests
+        shell: pwsh
+        working-directory: NotchDock
+        run: |
+          cmake -S . -B build-release-tests -G "Visual Studio 17 2022" -A x64 -DNOTCHDOCK_BUILD_TESTS=ON
+          if ($LASTEXITCODE) { throw "Configuring unit tests failed." }
+          cmake --build build-release-tests --config Release --target NotchDockTests
+          if ($LASTEXITCODE) { throw "Building unit tests failed." }
+          ctest --test-dir build-release-tests -C Release --output-on-failure --no-tests=error
+          if ($LASTEXITCODE) { throw "Unit tests failed." }
+
       - name: Build x64 installer
         shell: pwsh
         run: |
@@ -48,7 +59,7 @@ jobs:
             throw "Expected exactly one installer named $expected. Check NotchDock/src/app.rc."
           }
 
-      - name: Publish only the installer
+      - name: Publish installer and SHA-256 checksum
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -56,18 +67,42 @@ jobs:
           $tag = $env:RELEASE_TAG
           $name = "NotchDock-Setup-$($tag.Substring(1))-x64.exe"
           $installer = Join-Path dist $name
+          $checksumName = "$name.sha256"
+          $checksum = Join-Path dist $checksumName
           $releaseJson = gh release view $tag --json assets
-          if ($LASTEXITCODE) {
-            gh release create $tag $installer --verify-tag --title "NotchDock $tag" --generate-notes
+          $exists = $LASTEXITCODE -eq 0
+          $assets = if ($exists) { ($releaseJson | ConvertFrom-Json).assets }
+          if (@($assets | Where-Object { $_.name -cnotin @($name, $checksumName) }).Count) {
+            throw "Release $tag already contains unexpected assets."
+          }
+          $hasInstaller = $assets.name -ccontains $name
+          $hasChecksum = $assets.name -ccontains $checksumName
+          $hashSource = $installer
+          if ($hasInstaller) {
+            # Hash the published bytes on reruns, even if a fresh build differs.
+            $published = Join-Path $env:RUNNER_TEMP 'notchdock-published'
+            gh release download $tag --pattern $name --dir $published
+            if ($LASTEXITCODE) { throw "Downloading the published installer failed." }
+            $hashSource = Join-Path $published $name
+          }
+          $hash = (Get-FileHash -LiteralPath $hashSource -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  $name"
+          Set-Content -LiteralPath $checksum -Value $line -Encoding ascii
+          if ($hasChecksum) {
+            if (!$hasInstaller) { throw "Release $tag has a checksum without an installer." }
+            gh release download $tag --pattern $checksumName --dir $published
+            if ($LASTEXITCODE) { throw "Downloading the published checksum failed." }
+            if ((Get-Content -LiteralPath (Join-Path $published $checksumName) -Raw).Trim() -cne $line) {
+              throw "Published checksum does not match the installer."
+            }
+          }
+          if (!$exists) {
+            gh release create $tag $installer $checksum --verify-tag --title "NotchDock $tag" --generate-notes
+          } elseif (!$hasInstaller) {
+            gh release upload $tag $installer $checksum
+          } elseif (!$hasChecksum) {
+            gh release upload $tag $checksum
           } else {
-            $assets = ($releaseJson | ConvertFrom-Json).assets
-            if (@($assets | Where-Object { $_.name -cne $name }).Count) {
-              throw "Release $tag already contains unexpected assets."
-            }
-            if (@($assets | Where-Object { $_.name -ceq $name }).Count) {
-              Write-Host "Release $tag already has its installer."
-              exit 0
-            }
-            gh release upload $tag $installer
+            exit 0
           }
           if ($LASTEXITCODE) { throw "Publishing release $tag failed." }

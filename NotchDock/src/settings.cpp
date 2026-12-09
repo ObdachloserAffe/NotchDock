@@ -23,7 +23,7 @@ constexpr int sidebarTop = 53;
 constexpr int sidebarStep = 36;
 constexpr int rowHeight = 70;
 constexpr int firstRow = 49;
-constexpr wchar_t anuratiWebsite[] = L"https://www.emmeranrichard.fr";
+constexpr wchar_t anuratiWebsite[] = L"https://troisieme-type.com/anurati-pro";
 constexpr wchar_t windowsFonts[] = L"ms-settings:fonts";
 constexpr RECT clockControls[]{
     {contentLeft, 84, contentLeft + 197, 110},
@@ -31,7 +31,7 @@ constexpr RECT clockControls[]{
     {contentLeft + 170, 150, contentLeft + 342, 179}
 };
 constexpr wchar_t fontHint[] =
-    L"Anurati ist nur f\u00FCr den pers\u00F6nlichen Gebrauch kostenlos. Download und Installation erfolgen durch dich.";
+    L"Anurati Pro ist kostenpflichtig. Schrift separat beziehen und installieren.";
 constexpr UINT_PTR openingTimer = 32;
 constexpr UINT openingFrameMs = 16;
 constexpr auto openingDuration = std::chrono::milliseconds(190);

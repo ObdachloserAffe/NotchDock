@@ -6,6 +6,7 @@
 
 #include "dock.h"
 #include "dock_recovery.h"
+#include "tray_flyout.h"
 #include "diagnostics.h"
 #include "palette.h"
 #include "settings.h"
@@ -18,6 +19,8 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
+#include <commctrl.h>
+#include <UIAutomationClient.h>
 #include <appmodel.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -50,6 +53,7 @@ constexpr UINT_PTR previewTimer = 3;
 constexpr UINT_PTR previewLeaveTimer = 4;
 constexpr UINT_PTR previewCaptureTimer = 5;
 constexpr UINT_PTR hoverMotionTimer = 6;
+constexpr UINT_PTR trayTimer = 7;
 constexpr UINT peekPositionFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
 constexpr wchar_t previewClass[] = L"NotchDock.DockPreview";
 constexpr float dockHeight = 48;
@@ -64,6 +68,56 @@ constexpr wchar_t nativeTaskbarClass[] = L"Shell_TrayWnd";
 constexpr wchar_t storeFamily[] = L"Microsoft.WindowsStore_8wekyb3d8bbwe";
 
 enum class Network { Offline, Ethernet, Wifi };
+
+bool invokeXamlChevron(HWND taskbar) {
+    ComPtr<IUIAutomation2> automation;
+    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+                               IID_PPV_ARGS(automation.GetAddressOf())))) return false;
+    automation->put_ConnectionTimeout(150);
+    automation->put_TransactionTimeout(150);
+    VARIANT value{};
+    value.vt = VT_BSTR;
+    value.bstrVal = SysAllocString(L"SystemTray.NormalButton");
+    if (!value.bstrVal) return false;
+    ComPtr<IUIAutomationCondition> normalButton;
+    const auto result = automation->CreatePropertyCondition(UIA_ClassNamePropertyId, value, normalButton.GetAddressOf());
+    VariantClear(&value);
+    if (FAILED(result)) return false;
+
+    struct Search {
+        IUIAutomation2* automation;
+        IUIAutomationCondition* condition;
+        bool invoked{};
+    } search{automation.Get(), normalButton.Get()};
+    EnumChildWindows(taskbar, [](HWND child, LPARAM context) -> BOOL {
+        wchar_t name[80]{};
+        if (!GetClassNameW(child, name, ARRAYSIZE(name)) ||
+            std::wstring_view(name) != L"Windows.UI.Composition.DesktopWindowContentBridge") return TRUE;
+        auto& search = *reinterpret_cast<Search*>(context);
+        ComPtr<IUIAutomationElement> root;
+        ComPtr<IUIAutomationElementArray> buttons;
+        if (FAILED(search.automation->ElementFromHandle(child, root.GetAddressOf())) || !root ||
+            FAILED(root->FindAll(TreeScope_Descendants, search.condition, buttons.GetAddressOf())) || !buttons) return TRUE;
+        int count{};
+        if (FAILED(buttons->get_Length(&count))) return TRUE;
+        for (int i = 0; i < count; ++i) {
+            ComPtr<IUIAutomationElement> candidate;
+            BSTR label{};
+            if (FAILED(buttons->GetElement(i, candidate.GetAddressOf())) || !candidate ||
+                FAILED(candidate->get_CurrentName(&label))) continue;
+            const std::unique_ptr<OLECHAR, decltype(&SysFreeString)> owned(label, SysFreeString);
+            if (!label || (_wcsicmp(label, L"Show hidden icons") &&
+                           _wcsicmp(label, L"Ausgeblendete Symbole einblenden") &&
+                           _wcsicmp(label, L"Ausgeblendete Symbole anzeigen"))) continue;
+            ComPtr<IUIAutomationInvokePattern> invoke;
+            search.invoked = SUCCEEDED(candidate->GetCurrentPatternAs(UIA_InvokePatternId,
+                IID_PPV_ARGS(invoke.GetAddressOf()))) && invoke && SUCCEEDED(invoke->Invoke());
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&search));
+    return search.invoked;
+}
 
 Network networkStatus() {
     MIB_IF_TABLE2* interfaces{};
@@ -214,7 +268,7 @@ struct Dock::State {
         bool store{};
         bool packaged{};
     };
-    enum class Action { Start, App, Pin, Back, Forward, Expand, Settings, Network, Clock };
+    enum class Action { Start, App, Pin, Back, Forward, Expand, Settings, Network, Tray, Clock };
     struct Button {
         D2D1_RECT_F box;
         Action action;
@@ -293,6 +347,11 @@ struct Dock::State {
     dock_recovery::WorkArea workArea;
     UINT taskbarCreated{};
     bool managingNative{};
+    HWND trayPopup{}, trayPreviousForeground{};
+    DWORD trayProcess{};
+    RECT trayOriginal{}, trayAnchor{};
+    bool trayWasTopmost{}, trayHadFocus{};
+    ULONGLONG trayDeadline{}, trayFeedbackUntil{};
     LPARAM originalTrayState{};
     HANDLE workAreaRecovery{};
     wchar_t time[64]{};
@@ -580,7 +639,8 @@ struct Dock::State {
             }
         }
         itemCount = apps.size() + hiddenPins.size();
-        const int fixed = static_cast<int>(32 + 5 + 26 + 8 + 31 + 26 + 63 + 2 * (padding + shoulderWidth));
+        constexpr float trayWidth = 24;
+        const int fixed = static_cast<int>(32 + 5 + 26 + 8 + 31 + 26 + trayWidth + 63 + 2 * (padding + shoulderWidth));
         const int plainSlots = std::max(1, (available - fixed) / static_cast<int>(appWidth));
         const bool overflow = itemCount > static_cast<size_t>(plainSlots);
         const int slots = overflow
@@ -611,6 +671,7 @@ struct Dock::State {
         x += 8;
         add(31, Action::Settings);
         add(26, Action::Network);
+        add(trayWidth, Action::Tray);
         add(63, Action::Clock);
         const int width = pixels(x + padding + shoulderWidth);
         const int height = pixels(dockHeight);
@@ -807,6 +868,7 @@ struct Dock::State {
     }
 
     void restoreNativeTaskbar() {
+        closeTrayFlyout();
         const bool armed = workAreaRecovery && WaitForSingleObject(workAreaRecovery, 0) == WAIT_OBJECT_0;
         if (armed) {
             restoreWorkArea(workArea);
@@ -971,6 +1033,10 @@ struct Dock::State {
                 fill(knobLeft, knobTop, knobLeft + knobWidth, knobTop + knobHeight);
                 fill(knobLeft + knobWidth + gap, trackTop, centerX + halfWidth, trackTop + trackHeight);
             }
+        } else if (action == Action::Tray) {
+            const float direction = trayPopup ? 1.0f : -1.0f;
+            ui_pixels::line(target.Get(), {x - 4, y - 2 * direction}, {x, y + 2 * direction}, brush.Get(), 1.3f);
+            ui_pixels::line(target.Get(), {x, y + 2 * direction}, {x + 4, y - 2 * direction}, brush.Get(), 1.3f);
         } else {
             const float direction = action == Action::Back || (action == Action::Expand && expanded)
                 ? -1.0f : 1.0f;
@@ -1108,6 +1174,7 @@ struct Dock::State {
                 const auto& button = buttons[i];
                 const bool active = button.target && isForeground(button.target);
                 const bool enabled =
+                    (button.action != Action::Tray || restored) &&
                     (button.action != Action::Back || first > 0) &&
                     (button.action != Action::Forward || first + visible < itemCount);
                 auto box = button.box;
@@ -1145,9 +1212,10 @@ struct Dock::State {
                 } else if (button.action == Action::Network) {
                     networkGlyph(x, y);
                 } else if (button.action == Action::Clock) {
-                    drawText(time, format.Get(), D2D1::RectF(box.left, y - 15, box.right, y + 1));
+                    const bool feedback = trayFeedbackUntil != 0;
+                    drawText(feedback ? L"Tray" : time, format.Get(), D2D1::RectF(box.left, y - 15, box.right, y + 1));
                     brush->SetColor(D2D1::ColorF(glassMode ? 0xDDDDDD : palette::secondary));
-                    drawText(date, dateFormat.Get(), D2D1::RectF(box.left, y + 1, box.right, y + 14));
+                    drawText(feedback ? L"nicht verf\u00FCgbar" : date, dateFormat.Get(), D2D1::RectF(box.left, y + 1, box.right, y + 14));
                 } else {
                     glyph(button.action, x, y);
                 }
@@ -1634,7 +1702,121 @@ struct Dock::State {
         }
     }
 
+    bool validTrayFlyout(HWND candidate) const {
+        DWORD process{};
+        wchar_t name[64]{};
+        return candidate && GetWindowThreadProcessId(candidate, &process) && process == trayProcess &&
+            GetClassNameW(candidate, name, ARRAYSIZE(name)) &&
+            (std::wstring_view(name) == L"NotifyIconOverflowWindow" ||
+             std::wstring_view(name) == L"TopLevelWindowForOverflowXamlIsland");
+    }
+
+    void closeTrayFlyout() {
+        if (validTrayFlyout(trayPopup)) {
+            SetWindowPos(trayPopup, trayWasTopmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                trayOriginal.left, trayOriginal.top, 0, 0,
+                SWP_HIDEWINDOW | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+        }
+        trayPopup = nullptr;
+        trayDeadline = trayFeedbackUntil = 0;
+        KillTimer(window, trayTimer);
+        InvalidateRect(window, nullptr, FALSE);
+    }
+
+    bool openTrayFlyout() {
+        const auto monitor = MonitorFromRect(&trayAnchor, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(monitor, &info)) return false;
+        for (const auto name : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
+            const auto flyout = FindWindowW(name, nullptr);
+            RECT rect{};
+            if (!validTrayFlyout(flyout) || !GetWindowRect(flyout, &rect) || IsRectEmpty(&rect)) continue;
+            if (const auto toolbar = FindWindowExW(flyout, nullptr, TOOLBARCLASSNAMEW, nullptr)) {
+                DWORD_PTR count{};
+                if (SendMessageTimeoutW(toolbar, TB_BUTTONCOUNT, 0, 0, SMTO_ABORTIFHUNG, 50, &count) && !count)
+                    continue;
+            }
+            const auto position = tray_flyout::above(info.rcWork, trayAnchor,
+                {rect.right - rect.left, rect.bottom - rect.top}, pixels(4));
+            const bool topmost = (GetWindowLongPtrW(flyout, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            if (!SetWindowPos(flyout, HWND_TOPMOST, position.x, position.y, 0, 0,
+                SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS)) continue;
+            trayPopup = flyout;
+            trayOriginal = rect;
+            trayWasTopmost = topmost;
+            trayHadFocus = false;
+            return true;
+        }
+        return false;
+    }
+
+    void trayUnavailable() {
+        closeTrayFlyout();
+        trayFeedbackUntil = GetTickCount64() + 2000;
+        if (!SetTimer(window, trayTimer, 100, nullptr)) trayFeedbackUntil = 0;
+        InvalidateRect(window, nullptr, FALSE);
+    }
+
+    void toggleTrayFlyout(D2D1_RECT_F box) {
+        if (trayPopup || trayDeadline) {
+            closeTrayFlyout();
+            return;
+        }
+        const auto bar = FindWindowW(nativeTaskbarClass, nullptr);
+        if (!restored || !bar || bar != nativeTaskbar || !GetWindowThreadProcessId(bar, &trayProcess)) return;
+        trayPreviousForeground = GetForegroundWindow();
+        trayAnchor = {bounds.left + pixels(box.left), bounds.top + pixels(box.top),
+                      bounds.left + pixels(box.right), bounds.top + pixels(box.bottom)};
+        trayFeedbackUntil = 0;
+        trayDeadline = GetTickCount64() + 500;
+        if (!openTrayFlyout()) {
+            const auto notify = FindWindowExW(bar, nullptr, L"TrayNotifyWnd", nullptr);
+            const auto button = notify ? FindWindowExW(notify, nullptr, L"Button", nullptr) : nullptr;
+            // Only dispatch to an unambiguous legacy chevron.
+            const bool legacy = button && !FindWindowExW(notify, button, L"Button", nullptr) &&
+                PostMessageW(button, BM_CLICK, 0, 0);
+            if (!legacy && !invokeXamlChevron(bar)) {
+                trayUnavailable();
+                return;
+            }
+        }
+        if (!SetTimer(window, trayTimer, 40, nullptr)) trayUnavailable();
+        InvalidateRect(window, nullptr, FALSE);
+    }
+
+    void trayTick() {
+        const auto now = GetTickCount64();
+        if (trayFeedbackUntil) {
+            if (now >= trayFeedbackUntil) closeTrayFlyout();
+            return;
+        }
+        if (FindWindowW(nativeTaskbarClass, nullptr) != nativeTaskbar) {
+            closeTrayFlyout();
+            return;
+        }
+        if (!trayPopup && trayDeadline) openTrayFlyout();
+        if (trayPopup && validTrayFlyout(trayPopup) && IsWindowVisible(trayPopup)) {
+            trayDeadline = 0;
+            const HWND foreground = GetForegroundWindow();
+            if (isForeground(trayPopup)) trayHadFocus = true;
+            else if (trayHadFocus || foreground != trayPreviousForeground) {
+                closeTrayFlyout();
+                return;
+            }
+            POINT cursor{};
+            RECT popup{};
+            if (((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) &&
+                GetCursorPos(&cursor) && GetWindowRect(trayPopup, &popup) &&
+                !PtInRect(&popup, cursor) && !PtInRect(&trayAnchor, cursor)) closeTrayFlyout();
+        } else if (trayDeadline) {
+            if (now >= trayDeadline) trayUnavailable();
+        } else {
+            closeTrayFlyout();
+        }
+    }
+
     void activate(const Button& button) {
+        if (button.action != Action::Tray && (trayPopup || trayDeadline)) closeTrayFlyout();
         switch (button.action) {
         case Action::Start: shortcut(); break;
         case Action::Settings: shortcut('A'); break;
@@ -1645,6 +1827,7 @@ struct Dock::State {
             }
             break;
         case Action::Back: page(false); break;
+        case Action::Tray: toggleTrayFlyout(button.box); break;
         case Action::Forward: page(true); break;
         case Action::Expand:
             expanded = !expanded;
@@ -1755,6 +1938,9 @@ struct Dock::State {
             return 0;
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
+            closeTrayFlyout();
+            queueRefresh();
+            return 0;
         case WM_SETTINGCHANGE: queueRefresh(); return 0;
         case WM_TIMECHANGE: updateClock(); return 0;
         case WM_TIMER:
@@ -1766,6 +1952,7 @@ struct Dock::State {
             }
             if (wp == glass::WindowBackdrop::timer) liveGlass.tick(window);
             if (wp == clockTimer) updateClock();
+            if (wp == trayTimer) trayTick();
             if (wp == menuTimer) dismissMenu();
             if (wp == previewTimer) previewTick();
             if (wp == previewLeaveTimer) previewLeaveTick();

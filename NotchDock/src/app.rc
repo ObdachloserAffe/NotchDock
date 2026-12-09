@@ -5,8 +5,8 @@ CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 101 ICON "notchdock.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,5,0
-PRODUCTVERSION 0,1,5,0
+FILEVERSION 0,1,6,0
+PRODUCTVERSION 0,1,6,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -16,9 +16,9 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "NotchDock\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 ObdachloserAffe\0"
-            VALUE "FileVersion", "0.1.5.0\0"
+            VALUE "FileVersion", "0.1.6.0\0"
             VALUE "ProductName", "NotchDock\0"
-            VALUE "ProductVersion", "0.1.5.0\0"
+            VALUE "ProductVersion", "0.1.6.0\0"
             VALUE "OriginalFilename", "NotchDock.exe\0"
         END
     END

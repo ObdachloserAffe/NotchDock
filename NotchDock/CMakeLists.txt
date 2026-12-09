@@ -1,6 +1,15 @@
 cmake_minimum_required(VERSION 3.21)
 project(NotchDock LANGUAGES CXX RC)
 
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/app.rc)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/src/app.rc" version_line REGEX "^PRODUCTVERSION [0-9]+,[0-9]+,[0-9]+,[0-9]+$")
+if(NOT version_line)
+    message(FATAL_ERROR "Missing PRODUCTVERSION in src/app.rc")
+endif()
+string(REPLACE "PRODUCTVERSION " "" app_version "${version_line}")
+string(REPLACE "," "." app_version "${app_version}")
+add_compile_definitions(NOTCHDOCK_VERSION=L"${app_version}")
+
 add_executable(NotchDock WIN32 src/main.cpp src/media.cpp src/lyrics.cpp src/volume.cpp src/shelf.cpp src/clipboard.cpp src/widgets.cpp src/controls.cpp src/display_brightness.cpp src/launcher.cpp src/recorder.cpp src/call_devices.cpp src/settings.cpp src/phone_share.cpp src/qr.cpp src/dock.cpp src/app.rc)
 target_compile_features(NotchDock PRIVATE cxx_std_20)
 target_sources(NotchDock PRIVATE src/game_strip.cpp src/diagnostics.cpp)

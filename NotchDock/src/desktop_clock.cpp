@@ -11,6 +11,7 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 constexpr PCWSTR anurati = L"Anurati";
+constexpr PCWSTR anuratiPro = L"Anurati Pro";
 constexpr PCWSTR detailFamily = L"Bahnschrift";
 constexpr PCWSTR systemFamily = L"Segoe UI";
 constexpr float dayTop = 10, dateBaseline = 75, timeBaseline = 111, sideInset = 12;
@@ -37,6 +38,12 @@ Font findFont(IDWriteFontCollection* collection, PCWSTR family, DWRITE_FONT_WEIG
 bool covers(const Font& font, UINT32 scalar) {
     UINT16 index{};
     return font.face && SUCCEEDED(font.face->GetGlyphIndices(&scalar, 1, &index)) && index != 0;
+}
+
+Font findAnurati(IDWriteFontCollection* collection) {
+    auto pro = findFont(collection, anuratiPro, DWRITE_FONT_WEIGHT_NORMAL);
+    if (pro.family) return pro;
+    return findFont(collection, anurati, DWRITE_FONT_WEIGHT_NORMAL);
 }
 
 float atCapHeight(const Font& font) {
@@ -120,14 +127,14 @@ bool hasAnurati() {
     return SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                reinterpret_cast<IUnknown**>(factory.GetAddressOf()))) &&
         SUCCEEDED(factory->GetSystemFontCollection(collection.GetAddressOf(), TRUE)) &&
-        findFont(collection.Get(), anurati, DWRITE_FONT_WEIGHT_NORMAL).family;
+        findAnurati(collection.Get()).family;
 }
 
 bool draw(ID2D1Factory& factory, IDWriteFactory& textFactory, ID2D1RenderTarget& target,
           ID2D1SolidColorBrush& brush, UINT dpi, const SYSTEMTIME& now) {
     ComPtr<IDWriteFontCollection> collection;
     textFactory.GetSystemFontCollection(collection.GetAddressOf(), TRUE);
-    const auto installed = findFont(collection.Get(), anurati, DWRITE_FONT_WEIGHT_NORMAL);
+    const auto installed = findAnurati(collection.Get());
     const auto bahn = findFont(collection.Get(), detailFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                               DWRITE_FONT_STRETCH_SEMI_CONDENSED);
     const auto details = [&](std::wstring_view value, float em) {

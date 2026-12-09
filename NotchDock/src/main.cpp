@@ -32,6 +32,7 @@
 #include "lyrics.h"
 #include "lyrics_view.h"
 #include "notch_tabs.h"
+#include "tray_icon.h"
 #include "launcher.h"
 #include "recorder.h"
 #include "call_devices.h"
@@ -67,6 +68,8 @@ constexpr UINT_PTR phoneCopyTimer = 17;
 constexpr UINT_PTR clockOrderTimer = 18;
 constexpr UINT_PTR clockOrderFallbackTimer = 19;
 constexpr UINT_PTR recorderSaveTimer = 20;
+constexpr UINT_PTR phoneReceiptTimer = 21;
+constexpr UINT_PTR trayIconRetryTimer = 22;
 constexpr UINT phoneShareLifetime = 5 * 60 * 1000;
 constexpr UINT redrawMessage = WM_APP;
 constexpr UINT openViewMessage = WM_APP + 13;
@@ -80,13 +83,15 @@ constexpr UINT cameraMessage = WM_APP + 9;
 constexpr UINT appearanceMessage = WM_APP + 10;
 constexpr UINT raiseIslandMessage = WM_APP + 4;
 constexpr UINT clockOrderMessage = WM_APP + 40;
+constexpr UINT trayIconMessage = WM_APP + 41;
+constexpr UINT appIconResource = 101;
 constexpr wchar_t desktopClockClass[] = L"NotchDock.DesktopClock";
 constexpr UINT redrawDesktopMessage = WM_APP + 5;
 constexpr int expandedWidth = 460;
 constexpr int expandedHeight = 174;
 constexpr int phoneWidth = 228;
-constexpr int phoneHeight = 428;
-constexpr int phoneInactiveHeight = 218;
+constexpr int phoneHeight = 466;
+constexpr int phoneInactiveHeight = 256;
 constexpr int lyricsWidth = 226;
 constexpr int lyricsHeight = 248;
 constexpr int cameraWidth = 208;
@@ -130,12 +135,10 @@ constexpr D2D1_RECT_F launcherSlot(size_t index) {
 }
 constexpr auto brightnessControl = D2D1_RECT_F{28, 43, 85, 139};
 constexpr auto soundControl = D2D1_RECT_F{91, 43, 148, 139};
-constexpr auto muteControl = D2D1_RECT_F{249, 93, 336, 139};
-constexpr auto batteryControl = D2D1_RECT_F{342, 93, 432, 139};
-constexpr auto wifiControl = D2D1_RECT_F{155, 43, 242, 88};
-constexpr auto bluetoothControl = D2D1_RECT_F{249, 43, 336, 88};
-constexpr auto nightControl = D2D1_RECT_F{342, 43, 432, 88};
-constexpr auto doNotDisturbControl = D2D1_RECT_F{155, 93, 242, 139};
+constexpr auto muteControl = D2D1_RECT_F{155, 93, 290, 139};
+constexpr auto batteryControl = D2D1_RECT_F{297, 93, 432, 139};
+constexpr auto wifiControl = D2D1_RECT_F{155, 43, 290, 88};
+constexpr auto bluetoothControl = D2D1_RECT_F{297, 43, 432, 88};
 struct PlanTile { D2D1_RECT_F box; std::wstring_view title; };
 constexpr PlanTile planTiles[]{
     {{28, 145, 160, 165}, L"Energiesparen"},
@@ -167,23 +170,27 @@ constexpr auto clearShelf = D2D1_RECT_F{405, 41, 430, 65};
 constexpr auto sendPhone = D2D1_RECT_F{203, 41, 331, 65};
 constexpr float phoneContentLeft = phoneLeft + 16, phoneContentRight = phoneRight - 16;
 constexpr float phoneCenter = (phoneContentLeft + phoneContentRight) / 2;
-constexpr auto finishPhone = D2D1_RECT_F{phoneContentLeft, 378, phoneContentRight, 410};
-constexpr auto finishInactivePhone = D2D1_RECT_F{phoneContentLeft, 168, phoneContentRight, 200};
+constexpr auto finishPhone = D2D1_RECT_F{phoneContentLeft, 416, phoneContentRight, 448};
+constexpr auto finishInactivePhone = D2D1_RECT_F{phoneContentLeft, 206, phoneContentRight, 238};
+constexpr auto openPhoneFolder = D2D1_RECT_F{phoneContentLeft, 378, phoneContentRight, 410};
+constexpr auto openInactivePhoneFolder = D2D1_RECT_F{phoneContentLeft, 168, phoneContentRight, 200};
 constexpr auto approvePhone = D2D1_RECT_F{phoneContentLeft, 331, phoneCenter - 4, 362};
 constexpr auto declinePhone = D2D1_RECT_F{phoneCenter + 4, 331, phoneContentRight, 362};
 constexpr auto copyPhone = D2D1_RECT_F{phoneContentLeft, 211, phoneContentRight, 243};
 constexpr auto networkSettingsPhone = D2D1_RECT_F{phoneContentLeft, 84, phoneContentRight, 115};
 constexpr auto allowPublicPhone = D2D1_RECT_F{phoneContentLeft, 123, phoneContentRight, 154};
-enum class PhoneAction { Finish, Copy, Approve, Decline, NetworkSettings, AllowPublic };
-enum class PhoneCopy { None, Copied, Failed };
-constexpr D2D1_RECT_F phoneButtons[]{finishPhone, copyPhone, approvePhone, declinePhone, networkSettingsPhone, allowPublicPhone};
+enum class PhoneAction { Finish, Copy, Approve, Decline, NetworkSettings, AllowPublic, OpenFolder };
+enum class PhoneCopy { None, Copied, Failed, FolderFailed };
+constexpr D2D1_RECT_F phoneButtons[]{finishPhone, copyPhone, approvePhone, declinePhone, networkSettingsPhone, allowPublicPhone, openPhoneFolder};
 D2D1_RECT_F phoneButton(const PhoneShare& share, int index) {
+    if (!share.active() && index == static_cast<int>(PhoneAction::OpenFolder)) return openInactivePhoneFolder;
     return index == static_cast<int>(PhoneAction::Finish) && !share.active()
         ? finishInactivePhone : phoneButtons[index];
 }
 bool phoneActionAvailable(const PhoneShare& share, PhoneAction action) {
     switch (action) {
-    case PhoneAction::Finish: return true;
+    case PhoneAction::Finish:
+    case PhoneAction::OpenFolder: return true;
     case PhoneAction::Copy: return share.active();
     case PhoneAction::Approve:
     case PhoneAction::Decline: return share.approval() != PhoneShare::Approval::None;
@@ -309,7 +316,7 @@ public:
               bool shelfOpen, bool incoming, const Volume& volume, const ClipboardHistory& history,
               bool clipboardOpen, ClipKind filter, size_t firstClip, std::wstring_view clipStatus,
               bool widgetsOpen, const Widgets& widgets, const PhoneShare& phoneShare, bool phonePanel, int phoneFocus,
-              PhoneCopy phoneCopy,
+              PhoneCopy phoneCopy, bool phoneReceipt,
               bool controlsOpen, const Controls& controls, std::optional<float> brightnessPreview,
               bool lyricsOpen, const Lyrics& lyrics, bool launcherOpen, const Launcher& launcher,
               ScreenRecorder::Status recording, bool callOpen, const CallDevices& call,
@@ -451,6 +458,10 @@ public:
         if (expansion == 1.0) {
             drawTabs(shelfOpen || incoming, clipboardOpen && !incoming, widgetsOpen && !incoming,
                      controlsOpen && !incoming, launcherOpen && !incoming, callOpen && !incoming, glass);
+            if (phoneReceipt) text(L"Empfangen", detailFormat.Get(), {19, 13, 83, 33}, palette::foreground);
+        } else if (expansion == 0.0 && phoneReceipt &&
+                   recording != ScreenRecorder::Status::Starting && recording != ScreenRecorder::Status::Recording) {
+            text(L"Empfangen", detailFormat.Get(), {49, 9, 112, 25}, palette::foreground);
         }
         if (recording == ScreenRecorder::Status::Starting || recording == ScreenRecorder::Status::Recording) {
             if (expansion == 0.0) {
@@ -1110,8 +1121,6 @@ private:
              controls.radioAvailable(false));
         tile(bluetoothControl, L"Bluetooth", controls.radioStatus(true), controls.radioOn(true),
              controls.radioAvailable(true));
-        tile(nightControl, L"Nachtlicht", L"Nicht verf\u00FCgbar", false, false);
-        tile(doNotDisturbControl, L"Fokus", L"Nicht verf\u00FCgbar", false, false);
         tile(muteControl, L"Stumm", volume.available() ? (volume.muted() ? L"Ton aus" : L"Ton an")
             : L"Kein Audioger\u00E4t", volume.available() && volume.muted());
         const bool battery = controls.power.BatteryLifePercent <= 100;
@@ -1408,6 +1417,8 @@ private:
                 if (share.asksPublicPermission()) button(allowPublicPhone, L"Trotzdem erlauben");
             }
         }
+        button(phoneButton(share, static_cast<int>(PhoneAction::OpenFolder)),
+               copy == PhoneCopy::FolderFailed ? L"Ordner nicht verf\u00FCgbar" : L"Eingangsordner \u00F6ffnen");
         button(phoneButton(share, 0), share.connected() ? L"Trennen" :
                share.active() ? L"Fertig" : share.publicBlocked() ? L"Abbrechen" : L"Zur\u00FCck", true);
         if (focus >= 0 && phoneActionAvailable(share, static_cast<PhoneAction>(focus))) {
@@ -1903,7 +1914,8 @@ public:
         definition.hInstance = instance;
         definition.lpfnWndProc = dispatch;
         definition.lpszClassName = windowClass;
-        definition.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+        appIcon = LoadIconW(instance, MAKEINTRESOURCEW(appIconResource));
+        definition.hIcon = appIcon;
         definition.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         if (!RegisterClassW(&definition)) return fail(L"Window registration failed.");
         WNDCLASSW widgetClass{};
@@ -1940,6 +1952,8 @@ public:
             return 1;
         }
         ShowWindow(window, SW_SHOWNOACTIVATE);
+        taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
+        updateTrayIcon();
         foregroundTarget = window;
         foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
             foregroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -2036,7 +2050,7 @@ private:
                             static_cast<float>(scale), scrub, hover, contentOpacity,
                             shelf, firstFile, shelfOpen, incoming, volume, clipboard,
                             clipboardOpen, clipFilter, firstClip, clipStatus, widgetsOpen, widgets,
-                            phoneShare, phonePanel, phoneFocus, phoneCopy, controlsOpen, controls, brightnessPreview,
+                            phoneShare, phonePanel, phoneFocus, phoneCopy, phoneReceipt, controlsOpen, controls, brightnessPreview,
                             showLyrics, lyrics, launcherOpen, launcher, recorder.status(), callOpen,
                             call, deviceChooser, firstDevice, showCamera, appearance);
         if (drawn) paintedScale = static_cast<float>(scale);
@@ -2964,7 +2978,7 @@ private:
         if (started &&
             !SetTimer(hwnd, phoneShareTimer, phoneShare.strict() ? 2 * 60 * 1000 : phoneShareLifetime, nullptr)) {
             phoneShare.stop();
-            phoneShare.addReceived(shelf);
+            drainPhoneReceived();
         }
     }
 
@@ -2992,6 +3006,12 @@ private:
             ShellExecuteW(hwnd, L"open", L"ms-settings:network", nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case PhoneAction::AllowPublic: beginPhoneShare(true); break;
+        case PhoneAction::OpenFolder:
+            if (!PhoneShare::openReceiveFolder(hwnd, settings.receiveFolder())) {
+                phoneCopy = PhoneCopy::FolderFailed;
+                SetTimer(hwnd, phoneCopyTimer, 2200, nullptr);
+            }
+            break;
         }
     }
 
@@ -3000,9 +3020,17 @@ private:
         KillTimer(hwnd, phoneCopyTimer);
         phoneCopy = PhoneCopy::None;
         phoneShare.stop();
-        phoneShare.addReceived(shelf);
+        drainPhoneReceived();
         phonePanel = false;
         phoneFocus = -1;
+    }
+
+    void drainPhoneReceived() {
+        if (!phoneShare.addReceived(shelf)) return;
+        if (shelfOpen && shelf.entries().size() > shelfSlots)
+            firstFile = shelf.entries().size() - shelfSlots;
+        phoneReceipt = SetTimer(hwnd, phoneReceiptTimer, 3000, nullptr) != 0;
+        redraw();
     }
 
     void scheduleFocus() {
@@ -3165,6 +3193,78 @@ private:
             L"SetWindowLongPtrW (GWL_EXSTYLE) failed");
     }
 
+    void updateTrayIcon() {
+        KillTimer(hwnd, trayIconRetryTimer);
+        if (trayIcon.add(hwnd, appIcon, trayIconMessage)) {
+            trayIconRetries = 0;
+        } else if (trayIconRetries++ < 5) {
+            SetTimer(hwnd, trayIconRetryTimer, 1000, nullptr);
+        }
+    }
+
+    void focusNotch(HWND restore) {
+        if (restore != hwnd) previousForeground = restore;
+        manual = true;
+        if (setPassive(false) &&
+            !requestForeground(hwnd, L"SetForegroundWindow (open) not confirmed")) {
+            setPassive(true);
+        }
+        animateTo(1.0);
+        redraw();
+    }
+
+    void trayContextMenu(POINT point) {
+        if (trayMenuOpen) return;
+        const auto menu = CreatePopupMenu();
+        if (!menu) return;
+        constexpr UINT preferences = 1, toggle = 2, quit = 3;
+        const bool built = AppendMenuW(menu, MF_STRING, preferences, L"Einstellungen") &&
+            AppendMenuW(menu, MF_STRING, toggle, goal == 1.0 ? L"Notch ausblenden" : L"Notch einblenden") &&
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr) &&
+            AppendMenuW(menu, MF_STRING, quit, L"Beenden");
+        if (!built) {
+            DestroyMenu(menu);
+            return;
+        }
+        const HWND restore = GetForegroundWindow();
+        const bool wasPassive = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0;
+        setPassive(false);
+        SetForegroundWindow(hwnd);
+        trayMenuOpen = true;
+        const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                           point.x, point.y, 0, hwnd, nullptr);
+        trayMenuOpen = false;
+        DestroyMenu(menu);
+        if (closing || !IsWindow(hwnd)) return;
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        setPassive(wasPassive);
+        if (command == quit) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return;
+        }
+        if (restore != hwnd && IsWindow(restore) && GetForegroundWindow() == hwnd)
+            SetForegroundWindow(restore);
+        if (command == preferences) {
+            if (manual) toggleByKey();
+            else animateTo(0.0);
+            settings.open(appInstance, hwnd, appearanceMessage);
+        } else if (command == toggle) {
+            toggleByKey();
+        }
+    }
+
+    void handleTrayIcon(WPARAM wp, LPARAM lp) {
+        if (closing || trayMenuOpen || !trayIcon.accepts(wp, lp)) return;
+        const auto event = LOWORD(lp);
+        if (event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK || event == NIN_SELECT || event == NIN_KEYSELECT) {
+            focusNotch(GetForegroundWindow());
+        } else if (event == WM_CONTEXTMENU || (!trayIcon.usesModernEvents() && event == WM_RBUTTONUP)) {
+            POINT point{GET_X_LPARAM(wp), GET_Y_LPARAM(wp)};
+            if (!trayIcon.usesModernEvents() || (point.x == -1 && point.y == -1)) GetCursorPos(&point);
+            trayContextMenu(point);
+        }
+    }
+
     void toggleByKey() {
         if (goal == 1.0) {
             const bool hadFocus = GetForegroundWindow() == hwnd;
@@ -3186,15 +3286,7 @@ private:
             previousForeground = nullptr;
             animateTo(0.0);
         } else {
-            const HWND foreground = GetForegroundWindow();
-            previousForeground = foreground == hwnd ? nullptr : foreground;
-            manual = true;
-            if (setPassive(false) &&
-                !requestForeground(hwnd, L"SetForegroundWindow (open) not confirmed")) {
-                // Keep the panel open in passive mode. The global hotkey still closes it.
-                setPassive(true);
-            }
-            animateTo(1.0);
+            focusNotch(GetForegroundWindow());
         }
         if (IsWindow(hwnd)) redraw();
     }
@@ -3212,7 +3304,16 @@ private:
     }
 
     LRESULT handle(UINT message, WPARAM wp, LPARAM lp) {
+        if (taskbarCreatedMessage && message == taskbarCreatedMessage && !closing) {
+            trayIcon.shellRecreated();
+            trayIconRetries = 0;
+            updateTrayIcon();
+            return 0;
+        }
         switch (message) {
+        case trayIconMessage:
+            handleTrayIcon(wp, lp);
+            return 0;
         case WM_PAINT:
             paintNotch();
             return 0;
@@ -3221,6 +3322,32 @@ private:
             break;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+        case WM_MOUSEWHEEL: {
+            RECT bounds{};
+            const POINT pointer{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (!fullyOpen() || incoming || phonePanel || !GetWindowRect(hwnd, &bounds) ||
+                !PtInRect(&bounds, pointer) || !(shelfOpen || clipboardOpen || deviceChooser)) break;
+            wheelRemainder += GET_WHEEL_DELTA_WPARAM(wp);
+            const int steps = wheelRemainder / WHEEL_DELTA;
+            wheelRemainder %= WHEEL_DELTA;
+            if (!steps) return 0;
+            const auto page = [steps](size_t& first, size_t count, size_t visible) {
+                const auto last = count > visible ? count - visible : 0;
+                first = std::min(first, last);
+                if (steps > 0) first -= std::min(first, static_cast<size_t>(steps));
+                else first += std::min(last - first, static_cast<size_t>(-steps));
+            };
+            if (shelfOpen) {
+                shelf.validate();
+                page(firstFile, shelf.entries().size(), shelfSlots);
+            } else if (clipboardOpen) {
+                page(firstClip, clipboard.count(clipFilter), clipboardSlots);
+            } else {
+                page(firstDevice, call.list(*deviceChooser).size(), chooserSlots);
+            }
+            redraw();
+            return 0;
+        }
         case WM_MOUSEMOVE: {
             if (!tracking) {
                 tracking = track(TME_HOVER | TME_LEAVE);
@@ -3276,6 +3403,7 @@ private:
             return 0;
         }
         case WM_MOUSELEAVE: {
+            wheelRemainder = 0;
             tracking = false;
             finishBrightnessDrag();
             pressed.reset();
@@ -3289,7 +3417,8 @@ private:
                 updateProgressTimer();
                 refresh = true;
             }
-            if (!manual && !incoming && !draggingOut && !widgetDrag && !launcherModal && !phonePanel) animateTo(0.0);
+            if (!manual && !incoming && !draggingOut && !widgetDrag && !launcherModal && !phonePanel && !trayMenuOpen)
+                animateTo(0.0);
             else if (refresh) redraw();
             return 0;
         }
@@ -3323,6 +3452,7 @@ private:
             }
             break;
         case WM_TIMER:
+            if (wp == trayIconRetryTimer) { updateTrayIcon(); return 0; }
             if (wp == renderRetryTimer) {
                 KillTimer(hwnd, renderRetryTimer);
                 retryRender = false;
@@ -3354,11 +3484,16 @@ private:
                 phoneCopy = PhoneCopy::None;
                 if (phonePanel) redraw();
             }
+            if (wp == phoneReceiptTimer) {
+                KillTimer(hwnd, phoneReceiptTimer);
+                phoneReceipt = false;
+                redraw();
+            }
             if (wp == widgetDragTimer) trackDesktopDrag();
             if (wp == phoneShareTimer) {
                 KillTimer(hwnd, phoneShareTimer);
                 phoneShare.stop();
-                phoneShare.addReceived(shelf);
+                drainPhoneReceived();
                 if (fullyOpen() && shelfOpen) redraw();
             }
             if (wp == widgetsTimer && widgetTimerRunning) {
@@ -3409,13 +3544,10 @@ private:
             redraw();
             return 0;
         case PhoneShare::receivedMessage: {
-            const auto previousCount = shelf.entries().size();
-            phoneShare.addReceived(shelf);
+            drainPhoneReceived();
             if (!phoneShare.active()) KillTimer(hwnd, phoneShareTimer);
             settings.refreshPhoneDevices();
             if (shelfOpen) {
-                if (shelf.entries().size() != previousCount && shelf.entries().size() > shelfSlots)
-                    firstFile = shelf.entries().size() - shelfSlots;
                 redraw();
             }
             return 0;
@@ -3493,9 +3625,12 @@ private:
             return 0;
         case WM_DESTROY:
             closing = true;
+            if (trayMenuOpen) EndMenu();
+            KillTimer(hwnd, trayIconRetryTimer);
             KillTimer(hwnd, renderRetryTimer);
             KillTimer(hwnd, recorderSaveTimer);
             dock.close();
+            trayIcon.remove();
             recorder.stop();
             call.stopPreview();
             phoneShare.stop();
@@ -3537,6 +3672,11 @@ private:
     }
 
     Surface surface;
+    TrayIcon trayIcon;
+    HICON appIcon{};
+    UINT taskbarCreatedMessage{};
+    unsigned trayIconRetries{};
+    bool trayMenuOpen{};
     Settings settings;
     Dock dock;
     GameStrip gameStrip;
@@ -3581,6 +3721,8 @@ private:
     bool phonePanel{};
     int phoneFocus{-1};
     PhoneCopy phoneCopy{PhoneCopy::None};
+    bool phoneReceipt{};
+    int wheelRemainder{};
     ClipboardHistory clipboard;
     Widgets widgets;
     bool widgetsOpen{};

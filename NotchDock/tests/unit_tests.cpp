@@ -4,8 +4,11 @@
 #include "clipboard_budget.h"
 #include "clock_glyphs.h"
 #include "dock_recovery.h"
+#include "tray_flyout.h"
+#include "tray_icon.h"
 #include "device_lifecycle.h"
 #include "lyrics.h"
+#include "lyrics_cache.h"
 #include "lyrics_view.h"
 #include "notch_tabs.h"
 #include "phone_devices.h"
@@ -22,6 +25,34 @@
 #include <mutex>
 #include <numbers>
 #include <random>
+
+TEST_CASE("Lyrics cache retains results and misses but not retryable errors") {
+    using Status = Lyrics::Status;
+    lyrics_cache::Cache cache;
+    cache.remember(L"Track", L"Artist", 180, Status::Ready, {{1, L"Line", {}}});
+    cache.remember(L"Missing", L"Artist", 0, Status::Missing, {});
+    cache.remember(L"Offline", L"Artist", 180, Status::Unavailable, {});
+    const auto* hit = cache.find(L"Track", L"Artist", 180.25);
+    REQUIRE(hit);
+    CHECK(hit->status == Status::Ready);
+    REQUIRE(hit->lines.size() == 1);
+    CHECK(hit->lines.front().text == L"Line");
+    const auto* miss = cache.find(L"Missing", L"Artist", 0);
+    REQUIRE(miss);
+    CHECK(miss->status == Status::Missing);
+    CHECK_FALSE(cache.find(L"Track", L"Artist", 200));
+    CHECK_FALSE(cache.find(L"Track", L"Different artist", 180));
+    CHECK_FALSE(cache.find(L"Offline", L"Artist", 180));
+    for (unsigned i = 0; i < 32; ++i)
+        cache.remember(std::to_wstring(i), L"Artist", 0, Status::Missing, {});
+    CHECK_FALSE(cache.find(L"Missing", L"Artist", 0));
+}
+
+TEST_CASE("LRCLIB identifies NotchDock with the build version and repository") {
+    const std::wstring_view agent = lyrics_cache::userAgent;
+    CHECK(agent.starts_with(L"NotchDock/" NOTCHDOCK_VERSION));
+    CHECK(agent.find(L"https://github.com/ObdachloserAffe/NotchDock") != std::wstring_view::npos);
+}
 
 TEST_CASE("Every Notch tab first opens fully opaque and only an open-tab change fades") {
     using namespace std::chrono_literals;
@@ -120,16 +151,16 @@ TEST_CASE("Expanded Notch and QR completion action fit a small monitor at 100 to
         const LONG margin = pixels(8, dpiScale);
         for (const LONG top : {0L, margin}) {
             const auto available = inset(work, margin, top);
-            const double scale = fitScale(available, 688, 428, dpiScale);
-            const auto bounds = place(available, {pixels(688, scale), pixels(428, scale)},
+            const double scale = fitScale(available, 688, 466, dpiScale);
+            const auto bounds = place(available, {pixels(688, scale), pixels(466, scale)},
                                       pixels(228, scale), false);
             CHECK(bounds.left >= work.left + margin);
             CHECK(bounds.top == work.top + top);
             CHECK(bounds.right <= work.right - margin);
             CHECK(bounds.bottom <= work.bottom - margin);
-            CHECK(pixels(410, scale) < bounds.bottom - bounds.top);
+            CHECK(pixels(448, scale) < bounds.bottom - bounds.top);
             CHECK(pixels(671, scale) < bounds.right - bounds.left);
-            if (dpiScale < 2) CHECK(scale == dpiScale);
+            if (dpiScale == 1.0) CHECK(scale == dpiScale);
             else CHECK(scale < dpiScale);
         }
     }
@@ -153,6 +184,52 @@ TEST_CASE("Settings stay centered with controls and glass shadow inside the work
             CHECK(std::abs((bounds.top + bounds.bottom) - (work.top + work.bottom)) <= 1);
         }
     }
+}
+
+TEST_CASE("Tray icon registers once, retries failures, and returns after Explorer recreation") {
+    static std::vector<DWORD> calls;
+    static bool permitAdd, permitVersion;
+    calls.clear();
+    permitAdd = permitVersion = false;
+    TrayIcon icon(+[](DWORD command, NOTIFYICONDATAW* data) -> BOOL {
+        calls.push_back(command);
+        CHECK(data->uID == TrayIcon::id);
+        CHECK(std::wstring_view(data->szTip) == L"NotchDock");
+        if (command == NIM_ADD || command == NIM_MODIFY) return permitAdd;
+        if (command == NIM_SETVERSION) return permitVersion;
+        return TRUE;
+    });
+    const auto window = reinterpret_cast<HWND>(static_cast<UINT_PTR>(10));
+    const auto image = reinterpret_cast<HICON>(static_cast<UINT_PTR>(20));
+    CHECK_FALSE(icon.add(window, image, WM_APP));
+    CHECK_FALSE(icon.accepts(1, WM_LBUTTONUP));
+    permitAdd = true;
+    CHECK(icon.add(window, image, WM_APP));
+    CHECK(icon.add(window, image, WM_APP));
+    CHECK_FALSE(icon.usesModernEvents());
+    CHECK(icon.accepts(1, WM_LBUTTONUP));
+    icon.shellRecreated();
+    permitVersion = true;
+    CHECK(icon.add(window, image, WM_APP));
+    CHECK(icon.usesModernEvents());
+    CHECK(icon.accepts(0, MAKELPARAM(WM_CONTEXTMENU, 1)));
+    CHECK_FALSE(icon.accepts(0, MAKELPARAM(WM_CONTEXTMENU, 2)));
+    icon.remove();
+    icon.remove();
+    const std::vector<DWORD> expected{NIM_ADD, NIM_MODIFY, NIM_ADD, NIM_SETVERSION, NIM_ADD, NIM_SETVERSION, NIM_DELETE};
+    CHECK(calls == expected);
+}
+
+TEST_CASE("Tray flyout anchors above the button and stays within the monitor work area") {
+    const RECT work{-1280, 0, 0, 760};
+    const auto centered = tray_flyout::above(work, {-260, 730, -230, 760}, {200, 150}, 4);
+    CHECK(centered.x == -345);
+    CHECK(centered.y == 576);
+    const auto right = tray_flyout::above(work, {-30, 730, 0, 760}, {200, 150}, 4);
+    CHECK(right.x == -200);
+    const auto left = tray_flyout::above(work, {-1280, 100, -1250, 120}, {200, 150}, 4);
+    CHECK(left.x == -1280);
+    CHECK(left.y == 0);
 }
 
 TEST_CASE("Taskbar recovery uses the current Explorer window independently from prior settings") {

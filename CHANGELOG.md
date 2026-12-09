@@ -4,6 +4,24 @@ Alle nennenswerten Änderungen an NotchDock werden hier dokumentiert. Das Format
 
 ## [Unreleased]
 
+## [0.1.6.0] - 2026-12-09
+
+### Added
+
+- NotchDock-Symbol im Windows-Infobereich mit Zugriff auf Notch, Einstellungen und reguläres Beenden.
+- Nativer Windows-Infobereich-Überlauf per Pfeil in der Ersatz-Taskleiste.
+- Mausrad in Ablage, Zwischenablage und Gerätelisten, Songtext-Session-Cache und direkter Zugang zum Handy-Eingangsordner mit Empfangsmeldung.
+- Optionale Registry-Bereinigung bei der Deinstallation sowie Unit-Tests und SHA-256-Prüfsumme im Release-Workflow.
+
+### Changed
+
+- Neues cyan-violettes ND-Icon für App und Installer. Steuerungs-Tab ohne Platzhalter für Nachtlicht und Fokus.
+
+### Fixed
+
+- Zertifikatsprüfung vor der Handy-Kopplung, robustere Taskleisten-Recovery und Z-Reihenfolge der Desktop-Uhr sowie begrenzte Fenstergrößen bei hoher DPI.
+- Aufnahmefehler behalten Teilaufnahmen bei und Geräte-Laufzeiten lassen sich separat diagnostizieren.
+
 ## [0.1.5.0] - 2026-12-07
 
 ### Changed

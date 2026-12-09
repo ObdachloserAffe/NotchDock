@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 
 #include "phone_share.h"
+#include <shellapi.h>
 #include "phone_devices.h"
 #include "phone_web.h"
 #include "phone_security.h"
@@ -781,13 +782,21 @@ void PhoneShare::stop() {
     stopping.push_back(std::move(state));
 }
 
-void PhoneShare::addReceived(FileShelf& shelf) {
+bool PhoneShare::openReceiveFolder(HWND owner, const std::wstring& configured) {
+    const auto folder = receiveDirectory(configured);
+    return !folder.empty() && reinterpret_cast<INT_PTR>(
+        ShellExecuteW(owner, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+}
+
+size_t PhoneShare::addReceived(FileShelf& shelf) {
+    size_t received{};
     const auto drain = [&](State& session) {
         std::vector<std::wstring> paths;
         {
             const std::scoped_lock lock(session.receivedLock);
             paths.swap(session.received);
         }
+        received += paths.size();
         for (auto& path : paths) shelf.addPath(std::move(path));
     };
     if (state) {
@@ -806,6 +815,7 @@ void PhoneShare::addReceived(FileShelf& shelf) {
         drain(*session);
         return done;
     });
+    return received;
 }
 PhoneShare::DisplayStatus PhoneShare::displayStatus() const {
     using Kind = DisplayStatus::Kind;

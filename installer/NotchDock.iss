@@ -50,6 +50,10 @@ german.MediaMissing=Windows Media Foundation fehlt. Installiere unter Windows N 
 english.MediaMissing=Windows Media Foundation is missing. On Windows N, install the Media Feature Pack first.
 german.AutostartFailed=Die Autostart-Einstellung konnte nicht bearbeitet werden.
 english.AutostartFailed=The startup setting could not be changed.
+german.RemovePreferences=Auch gespeicherte Einstellungen, Launcher-Verknüpfungen, angeheftete Apps und gekoppelte Geräte für dieses Windows-Konto löschen?
+english.RemovePreferences=Also remove saved settings, launcher shortcuts, pinned apps and paired devices for this Windows account?
+german.RemovePreferencesFailed=Einige NotchDock-Einstellungen konnten nicht aus der Registry entfernt werden.
+english.RemovePreferencesFailed=Some NotchDock settings could not be removed from the registry.
 
 [Tasks]
 Name: "startmenu"; Description: "{cm:StartMenuShortcut}"
@@ -206,14 +210,38 @@ begin
     SuppressibleMsgBox(CustomMessage('AutostartFailed'), mbError, MB_OK, IDOK);
 end;
 
+var
+  RemovePreferences: Boolean;
+
+function DeletePreferenceKey(const Name: string): Boolean;
+var
+  Key: string;
+begin
+  Key := 'Software\IslandOverlay\' + Name;
+  Result := not RegKeyExists(HKCU, Key);
+  if not Result then Result := RegDeleteKeyIncludingSubkeys(HKCU, Key);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Problem: string;
+  Success: Boolean;
 begin
-  if CurUninstallStep <> usUninstall then Exit;
-  Problem := CloseNotchDock(True);
-  if Problem <> '' then RaiseException(Problem);
-  if not RemoveOwnedAutostart then RaiseException(CustomMessage('AutostartFailed'));
+  if CurUninstallStep = usUninstall then begin
+    Problem := CloseNotchDock(True);
+    if Problem <> '' then RaiseException(Problem);
+    if not RemoveOwnedAutostart then RaiseException(CustomMessage('AutostartFailed'));
+    if not UninstallSilent then
+      RemovePreferences := SuppressibleMsgBox(CustomMessage('RemovePreferences'),
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  end else if (CurUninstallStep = usPostUninstall) and RemovePreferences then begin
+    Success := DeletePreferenceKey('Appearance');
+    if not DeletePreferenceKey('Launcher') then Success := False;
+    if not DeletePreferenceKey('Taskbar') then Success := False;
+    if not DeletePreferenceKey('PhoneShare') then Success := False;
+    if not Success then
+      SuppressibleMsgBox(CustomMessage('RemovePreferencesFailed'), mbError, MB_OK, IDOK);
+  end;
 end;
 procedure DeinitializeSetup;
 begin

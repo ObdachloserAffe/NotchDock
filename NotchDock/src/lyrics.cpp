@@ -1,4 +1,5 @@
 #include "lyrics.h"
+#include "lyrics_cache.h"
 #include "diagnostics.h"
 
 #include <objbase.h>
@@ -103,7 +104,7 @@ Result fetch(const Request& request, Clock::time_point& next) {
     if (title.empty() || artist.empty()) return result;
     // When the lyrics panel is open, LRCLIB receives title and artist via HTTPS.
     const std::wstring path = L"/api/search?track_name=" + title + L"&artist_name=" + artist;
-    const HttpHandle session{WinHttpOpen(L"IslandOverlay/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    const HttpHandle session{WinHttpOpen(lyrics_cache::userAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
     if (!session.value) return transportFailure();
     if (!WinHttpSetTimeouts(session.value, 3000, 3500, 3500, 3500)) return transportFailure();
@@ -168,6 +169,7 @@ struct Lyrics::State {
     std::condition_variable_any ready;
     std::optional<Request> job;
     std::optional<Result> answer;
+    lyrics_cache::Cache cache;
     uint64_t generation{};
     HWND window{};
     UINT message{};
@@ -184,6 +186,17 @@ struct Lyrics::State {
                 if (token.stop_requested() || !job) continue;
             }
             auto request = std::exchange(job, std::nullopt);
+            try {
+                if (const auto* cached = cache.find(request->title, request->artist, request->duration)) {
+                    if (window) {
+                        answer = Result{request->track, cached->status, cached->lines};
+                        PostMessageW(window, message, 0, 0);
+                    }
+                    continue;
+                }
+            } catch (...) {
+                diagnostics::log(diagnostics::Event::LyricsWorker, diagnostics::Domain::Internal, 2);
+            }
             lock.unlock();
             Result result{request->track, Status::Unavailable, {}};
             try {
@@ -198,6 +211,11 @@ struct Lyrics::State {
             }
             availableAt = std::max(availableAt, Clock::now() + std::chrono::milliseconds(400));
             lock.lock();
+            try {
+                cache.remember(request->title, request->artist, request->duration, result.status, result.lines);
+            } catch (...) {
+                diagnostics::log(diagnostics::Event::LyricsWorker, diagnostics::Domain::Internal, 2);
+            }
             if (window && !token.stop_requested() && request->generation == generation) {
                 constexpr unsigned maxRetries = 3;
                 if (result.transient && request->retries < maxRetries) {
@@ -253,6 +271,13 @@ void Lyrics::lookup(HWND window, UINT message, uint64_t track, std::wstring_view
     {
         const std::lock_guard lock(state->mutex);
         state->answer.reset();
+        if (const auto* cached = state->cache.find(title, artist, duration)) {
+            ++state->generation;
+            state->job.reset();
+            currentStatus = cached->status;
+            currentLines = cached->lines;
+            return;
+        }
         state->job = Request{track, std::wstring(title), std::wstring(artist), duration, ++state->generation};
     }
     state->ready.notify_one();
