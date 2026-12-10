@@ -14,7 +14,10 @@ public:
     PhoneShare();
     ~PhoneShare();
     static constexpr UINT receivedMessage = WM_APP + 11;
-    bool start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder, bool publicPermission = false);
+    static constexpr UINT controllerMessage = WM_APP + 42;
+    static constexpr unsigned controllerMinutes = 10;
+    bool start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder,
+               bool publicPermission = false, bool controller = false);
     size_t addReceived(FileShelf& shelf);
     static bool openReceiveFolder(HWND owner, const std::wstring& receiveFolder);
     void stop();
@@ -38,6 +41,9 @@ public:
     bool strict() const;
     void decide(bool allow);
     bool connected() const;
+    bool controllerMode() const { return wantsController; }
+    bool controllerOnline() const;
+    bool expireControllerPairing();
 
 private:
     struct State;
@@ -47,6 +53,7 @@ private:
     std::wstring failure;
     bool askPublic{};
     bool blockedPublic{};
+    bool wantsController{};
     uint64_t askedAdapter{};
     uint32_t askedAddress{};
 };

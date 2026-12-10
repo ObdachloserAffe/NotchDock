@@ -32,6 +32,7 @@
 #include "lyrics.h"
 #include "lyrics_view.h"
 #include "notch_tabs.h"
+#include "controller_session.h"
 #include "tray_icon.h"
 #include "launcher.h"
 #include "recorder.h"
@@ -70,6 +71,7 @@ constexpr UINT_PTR clockOrderFallbackTimer = 19;
 constexpr UINT_PTR recorderSaveTimer = 20;
 constexpr UINT_PTR phoneReceiptTimer = 21;
 constexpr UINT_PTR trayIconRetryTimer = 22;
+constexpr UINT_PTR controllerPairTimer = 23;
 constexpr UINT phoneShareLifetime = 5 * 60 * 1000;
 constexpr UINT redrawMessage = WM_APP;
 constexpr UINT openViewMessage = WM_APP + 13;
@@ -112,7 +114,8 @@ constexpr auto widgetsTab = D2D1_RECT_F{186, 4, 216, 38};
 constexpr auto controlsTab = D2D1_RECT_F{220, 4, 250, 38};
 constexpr auto launcherTab = D2D1_RECT_F{254, 4, 284, 38};
 constexpr auto callTab = D2D1_RECT_F{288, 4, 318, 38};
-constexpr auto settingsButton = D2D1_RECT_F{331, 4, 361, 38};
+constexpr auto controllerTab = D2D1_RECT_F{322, 4, 352, 38};
+constexpr auto settingsButton = D2D1_RECT_F{357, 4, 387, 38};
 constexpr auto microphoneMute = D2D1_RECT_F{39, 48, 126, 135};
 constexpr auto outputPick = D2D1_RECT_F{151, 45, 430, 79};
 constexpr auto inputPick = D2D1_RECT_F{151, 84, 430, 118};
@@ -168,6 +171,7 @@ constexpr D2D1_RECT_F clipboardCard(size_t slot) {
 }
 constexpr auto clearShelf = D2D1_RECT_F{405, 41, 430, 65};
 constexpr auto sendPhone = D2D1_RECT_F{203, 41, 331, 65};
+constexpr auto startControllerButton = D2D1_RECT_F{28, 102, 207, 135};
 constexpr float phoneContentLeft = phoneLeft + 16, phoneContentRight = phoneRight - 16;
 constexpr float phoneCenter = (phoneContentLeft + phoneContentRight) / 2;
 constexpr auto finishPhone = D2D1_RECT_F{phoneContentLeft, 416, phoneContentRight, 448};
@@ -189,8 +193,8 @@ D2D1_RECT_F phoneButton(const PhoneShare& share, int index) {
 }
 bool phoneActionAvailable(const PhoneShare& share, PhoneAction action) {
     switch (action) {
-    case PhoneAction::Finish:
-    case PhoneAction::OpenFolder: return true;
+    case PhoneAction::Finish: return true;
+    case PhoneAction::OpenFolder: return !share.controllerMode();
     case PhoneAction::Copy: return share.active();
     case PhoneAction::Approve:
     case PhoneAction::Decline: return share.approval() != PhoneShare::Approval::None;
@@ -200,7 +204,7 @@ bool phoneActionAvailable(const PhoneShare& share, PhoneAction action) {
     return false;
 }
 constexpr auto closePhone = D2D1_RECT_F{phoneContentRight - 26, 13, phoneContentRight, 39};
-constexpr auto lyricsButton = D2D1_RECT_F{367, 7, 432, 32};
+constexpr auto lyricsButton = D2D1_RECT_F{392, 7, 444, 32};
 constexpr auto retryLyrics = D2D1_RECT_F{456, 139, 572, 164};
 constexpr auto olderFiles = D2D1_RECT_F{346, 41, 371, 65};
 constexpr auto newerFiles = D2D1_RECT_F{375, 41, 400, 65};
@@ -316,7 +320,7 @@ public:
               bool shelfOpen, bool incoming, const Volume& volume, const ClipboardHistory& history,
               bool clipboardOpen, ClipKind filter, size_t firstClip, std::wstring_view clipStatus,
               bool widgetsOpen, const Widgets& widgets, const PhoneShare& phoneShare, bool phonePanel, int phoneFocus,
-              PhoneCopy phoneCopy, bool phoneReceipt,
+              PhoneCopy phoneCopy, bool phoneReceipt, bool controllerOpen, const PhoneShare& controller,
               bool controlsOpen, const Controls& controls, std::optional<float> brightnessPreview,
               bool lyricsOpen, const Lyrics& lyrics, bool launcherOpen, const Launcher& launcher,
               ScreenRecorder::Status recording, bool callOpen, const CallDevices& call,
@@ -350,7 +354,7 @@ public:
             cameraImage.reset();
             cameraBitmap.Reset();
         }
-        const bool showMusic = !shelfOpen && !incoming && !clipboardOpen && !widgetsOpen &&
+        const bool showMusic = !shelfOpen && !incoming && !clipboardOpen && !widgetsOpen && !controllerOpen &&
             !controlsOpen && !launcherOpen && !callOpen;
         const unsigned background = appearance.backgroundColor();
         auto* backdrop = expansion == 1.0 && showMusic &&
@@ -434,6 +438,19 @@ public:
         if (expansion == 1.0 && (shelfOpen || incoming)) {
             drawShelf(shelf, firstFile, incoming);
             if (phoneRail && right >= (phoneRight - 1) * scale) drawPhoneShare(phoneShare, phoneFocus, scale, phoneCopy);
+        } else if (expansion == 1.0 && controllerOpen) {
+            text(L"Controller", trackFormat.Get(), {28, 47, 430, 76}, palette::foreground);
+            if (controller.active()) {
+                const auto status = controller.displayStatus();
+                text(status.kind == PhoneShare::DisplayStatus::Kind::Pin ? L"Warte auf Kopplung" : status.text,
+                     artistFormat.Get(), {28, 79, 430, 99}, palette::foreground);
+                label(startControllerButton, controller.controllerOnline() ? L"Trennen" : L"Kopplung abbrechen", true, true);
+                if (phoneRail && right >= (phoneRight - 1) * scale) drawPhoneShare(controller, phoneFocus, scale, phoneCopy);
+            } else {
+                text(controller.error().empty() ? std::wstring_view(L"Nicht verbunden") : std::wstring_view(controller.error()),
+                     artistFormat.Get(), {28, 79, 430, 99}, palette::secondary);
+                label(startControllerButton, L"Controller koppeln", true, true);
+            }
         } else if (expansion == 1.0 && clipboardOpen) {
             drawClipboard(history, filter, firstClip, clipStatus);
         } else if (expansion == 1.0 && widgetsOpen) {
@@ -457,7 +474,8 @@ public:
         if (fadeContent) target->PopLayer();
         if (expansion == 1.0) {
             drawTabs(shelfOpen || incoming, clipboardOpen && !incoming, widgetsOpen && !incoming,
-                     controlsOpen && !incoming, launcherOpen && !incoming, callOpen && !incoming, glass);
+                     controlsOpen && !incoming, launcherOpen && !incoming, callOpen && !incoming,
+                     controllerOpen && !incoming, glass);
             if (phoneReceipt) text(L"Empfangen", detailFormat.Get(), {19, 13, 83, 33}, palette::foreground);
         } else if (expansion == 0.0 && phoneReceipt &&
                    recording != ScreenRecorder::Status::Starting && recording != ScreenRecorder::Status::Recording) {
@@ -790,11 +808,15 @@ private:
     }
 
     void drawTabs(bool shelfSelected, bool clipboardSelected, bool widgetsSelected, bool controlsSelected,
-                  bool launcherSelected, bool callSelected, bool glass) {
+                  bool launcherSelected, bool callSelected, bool controllerSelected, bool glass) {
         const unsigned inactive = glass ? 0xDADADA : palette::muted;
         const auto selected = shelfSelected ? shelfTab : clipboardSelected ? clipboardTab :
             widgetsSelected ? widgetsTab : controlsSelected ? controlsTab :
-            launcherSelected ? launcherTab : callSelected ? callTab : mediaTab;
+            launcherSelected ? launcherTab : callSelected ? callTab : controllerSelected ? controllerTab : mediaTab;
+        const float pad = centerX(controllerTab);
+        brush->SetColor(D2D1::ColorF(controllerSelected ? palette::foreground : inactive));
+        target->DrawRoundedRectangle(D2D1::RoundedRect({pad - 8, 14, pad + 8, 26}, 3, 3), brush.Get(), 1.4f);
+        ui_pixels::line(target.Get(), {pad - 3, 22}, {pad + 3, 22}, brush.Get(), 1.1f);
         brush->SetColor(D2D1::ColorF(selected.left == mediaTab.left ? palette::foreground : inactive));
         const float note = centerX(mediaTab);
         ui_pixels::line(target.Get(), {note - 3, 25}, {note - 3, 18}, brush.Get(), 1.5f);
@@ -1352,7 +1374,7 @@ private:
             }
             centerText(value, phoneActionFormat.Get(), box, primary ? 0x141414 : 0xFAFAFA);
         };
-        text(L"Handy-Transfer", titleFormat.Get(),
+        text(share.controllerMode() ? L"Controller" : L"Handy-Transfer", titleFormat.Get(),
              {phoneContentLeft, 16, closePhone.left - 8, 39}, 0xFFFFFF);
         button(closePhone, L"\u00D7");
         if (share.active()) {
@@ -1391,7 +1413,7 @@ private:
                 const auto title = approval == PhoneShare::Approval::Strict ? share.peerLabel() :
                     std::wstring(remember ? L"Gekoppeltes Ger\u00E4t merken?" : L"Bekanntes Ger\u00E4t zulassen?");
                 centerText(title, phoneFormat.Get(), {phoneContentLeft, 294, phoneContentRight, 325}, 0xFFFFFF);
-                button(approvePhone, remember ? L"Merken" : L"Zulassen");
+                button(approvePhone, share.controllerMode() ? L"PC steuern" : remember ? L"Merken" : L"Zulassen");
                 button(declinePhone, remember ? L"Nicht merken" : L"Ablehnen");
             } else {
                 const auto status = share.displayStatus();
@@ -1417,8 +1439,9 @@ private:
                 if (share.asksPublicPermission()) button(allowPublicPhone, L"Trotzdem erlauben");
             }
         }
-        button(phoneButton(share, static_cast<int>(PhoneAction::OpenFolder)),
-               copy == PhoneCopy::FolderFailed ? L"Ordner nicht verf\u00FCgbar" : L"Eingangsordner \u00F6ffnen");
+        if (!share.controllerMode())
+            button(phoneButton(share, static_cast<int>(PhoneAction::OpenFolder)),
+                   copy == PhoneCopy::FolderFailed ? L"Ordner nicht verf\u00FCgbar" : L"Eingangsordner \u00F6ffnen");
         button(phoneButton(share, 0), share.connected() ? L"Trennen" :
                share.active() ? L"Fertig" : share.publicBlocked() ? L"Abbrechen" : L"Zur\u00FCck", true);
         if (focus >= 0 && phoneActionAvailable(share, static_cast<PhoneAction>(focus))) {
@@ -2010,8 +2033,10 @@ private:
         const bool showPhone = phonePanel && shelfOpen && !incoming;
         const bool showLyrics = lyricsOpen && mediaExpanded;
         const bool showCamera = cameraOpen && callActive;
-        const int railWidth = showPhone ? phoneWidth : showLyrics ? lyricsWidth : showCamera ? cameraWidth : 0;
-        const int targetHeight = showPhone ? (phoneShare.active() ? phoneHeight : phoneInactiveHeight) : showLyrics ? lyricsHeight :
+        const bool showControllerRail = controllerOpen && controller.active() && !incoming;
+        const int railWidth = showPhone || showControllerRail ? phoneWidth : showLyrics ? lyricsWidth : showCamera ? cameraWidth : 0;
+        const int targetHeight = showControllerRail ? phoneHeight :
+            showPhone ? (phoneShare.active() ? phoneHeight : phoneInactiveHeight) : showLyrics ? lyricsHeight :
             showCamera ? cameraHeight : expandedHeight;
         const auto now = Clock::now();
         railMotion.moveTo(railWidth, now, std::chrono::milliseconds(160));
@@ -2035,7 +2060,8 @@ private:
         using notch_tabs::Tab;
         const auto tab = incoming || shelfOpen ? Tab::Shelf : clipboardOpen ? Tab::Clipboard :
                          widgetsOpen ? Tab::Widgets : controlsOpen ? Tab::Controls :
-                         launcherOpen ? Tab::Launcher : callOpen ? Tab::Call : Tab::Media;
+                         launcherOpen ? Tab::Launcher : callOpen ? Tab::Call :
+                         controllerOpen ? Tab::Controller : Tab::Media;
         const auto contentOpacity = tabTransition.update(progress == 1.0, tab, now);
         constexpr Media::Action actions[]{Media::Action::Previous, Media::Action::Toggle, Media::Action::Next};
         std::array<float, 3> hover{};
@@ -2050,7 +2076,8 @@ private:
                             static_cast<float>(scale), scrub, hover, contentOpacity,
                             shelf, firstFile, shelfOpen, incoming, volume, clipboard,
                             clipboardOpen, clipFilter, firstClip, clipStatus, widgetsOpen, widgets,
-                            phoneShare, phonePanel, phoneFocus, phoneCopy, phoneReceipt, controlsOpen, controls, brightnessPreview,
+                            phoneShare, showPhone || showControllerRail, phoneFocus, phoneCopy, phoneReceipt,
+                            controllerOpen, controller, controlsOpen, controls, brightnessPreview,
                             showLyrics, lyrics, launcherOpen, launcher, recorder.status(), callOpen,
                             call, deviceChooser, firstDevice, showCamera, appearance);
         if (drawn) paintedScale = static_cast<float>(scale);
@@ -2656,7 +2683,7 @@ private:
             }
         }
         const bool show = goal == 1.0 && !shelfOpen && !clipboardOpen && !widgetsOpen &&
-            !controlsOpen && !launcherOpen && !callOpen && !incoming;
+            !controlsOpen && !launcherOpen && !callOpen && !controllerOpen && !incoming;
         const bool needAudio = show || showControls;
         if (needAudio != audioOpen) {
             audioOpen = needAudio;
@@ -2704,6 +2731,7 @@ private:
             controlsOpen = false;
             launcherOpen = false;
             callOpen = false;
+            controllerOpen = false;
             shelf.validate();
             firstFile = shelf.entries().size() > shelfSlots ? shelf.entries().size() - shelfSlots : 0;
         }
@@ -2748,11 +2776,12 @@ private:
                 (((media.available() || lyricsOpen) && contains(lyricsButton, point.x, point.y)) ||
                  (lyricsOpen && lyrics.status() == Lyrics::Status::Unavailable && contains(retryLyrics, point.x, point.y)));
             if (!fullyOpen() || incoming ||
-                (!shelfOpen && !clipboardOpen && !widgetsOpen && !controlsOpen && !launcherOpen && !callOpen &&
+                (!shelfOpen && !clipboardOpen && !widgetsOpen && !controlsOpen && !launcherOpen && !callOpen && !controllerOpen &&
                  !contains(shelfTab, point.x, point.y) &&
                  !contains(controlsTab, point.x, point.y) &&
                  !contains(launcherTab, point.x, point.y) &&
                  !contains(callTab, point.x, point.y) &&
+                 !contains(controllerTab, point.x, point.y) &&
                  !contains(settingsButton, point.x, point.y) &&
                  !lyricsHit &&
                  !contains(clipboardTab, point.x, point.y) &&
@@ -2781,13 +2810,16 @@ private:
             if (lyricsOpen) lookupLyrics();
             else lyrics.pause();
         } else if (clicked(shelfTab) || clicked(mediaTab) || clicked(clipboardTab) || clicked(widgetsTab) ||
-            clicked(controlsTab) || clicked(launcherTab) || clicked(callTab)) {
+            clicked(controlsTab) || clicked(launcherTab) || clicked(callTab) || clicked(controllerTab)) {
             shelfOpen = clicked(shelfTab);
             clipboardOpen = clicked(clipboardTab);
             widgetsOpen = clicked(widgetsTab);
             controlsOpen = clicked(controlsTab);
             launcherOpen = clicked(launcherTab);
             callOpen = clicked(callTab);
+            controllerOpen = clicked(controllerTab);
+            phoneFocus = -1;
+            phoneCopy = PhoneCopy::None;
             clipStatus = {};
             if (shelfOpen) shelf.validate();
             syncMediaView();
@@ -2804,6 +2836,19 @@ private:
             else if (clicked(focusReset)) widgets.resetFocus();
             scheduleFocus();
             redrawDesktop();
+        } else if (controllerOpen) {
+            if (clicked(startControllerButton)) {
+                if (controller.active()) endController();
+                else beginController();
+            } else if (controller.active()) {
+                if (clicked(closePhone)) endController();
+                else for (int i = 0; i < ARRAYSIZE(phoneButtons); ++i) {
+                    if (clicked(phoneButton(controller, i)) && phoneActionAvailable(controller, static_cast<PhoneAction>(i))) {
+                        runPhoneAction(static_cast<PhoneAction>(i));
+                        break;
+                    }
+                }
+            }
         } else if (shelfOpen) {
             if (phonePanel) {
                 if (clicked(closePhone)) endPhoneShare();
@@ -2967,6 +3012,22 @@ private:
         }
     }
 
+    void beginController() {
+        phoneCopy = PhoneCopy::None;
+        phoneFocus = -1;
+        if (controller.start(shelf, hwnd, {}, false, true) &&
+            !SetTimer(hwnd, controllerPairTimer, PhoneShare::controllerMinutes * 60 * 1000, nullptr))
+            endController();
+    }
+
+    void endController() {
+        KillTimer(hwnd, controllerPairTimer);
+        phoneCopy = PhoneCopy::None;
+        phoneFocus = -1;
+        controller.stop();
+        controllerState.observe(false);
+    }
+
     void beginPhoneShare(bool allowPublic) {
         KillTimer(hwnd, phoneCopyTimer);
         phoneCopy = PhoneCopy::None;
@@ -2994,14 +3055,18 @@ private:
     }
 
     void runPhoneAction(PhoneAction action) {
+        auto& share = controllerOpen ? controller : phoneShare;
         switch (action) {
-        case PhoneAction::Finish: endPhoneShare(); break;
+        case PhoneAction::Finish:
+            if (controllerOpen) endController();
+            else endPhoneShare();
+            break;
         case PhoneAction::Copy:
-            phoneCopy = phoneShare.copyLink(hwnd) ? PhoneCopy::Copied : PhoneCopy::Failed;
+            phoneCopy = share.copyLink(hwnd) ? PhoneCopy::Copied : PhoneCopy::Failed;
             SetTimer(hwnd, phoneCopyTimer, 2200, nullptr);
             break;
-        case PhoneAction::Approve: phoneShare.decide(true); break;
-        case PhoneAction::Decline: phoneShare.decide(false); break;
+        case PhoneAction::Approve: share.decide(true); break;
+        case PhoneAction::Decline: share.decide(false); break;
         case PhoneAction::NetworkSettings:
             ShellExecuteW(hwnd, L"open", L"ms-settings:network", nullptr, nullptr, SW_SHOWNORMAL);
             break;
@@ -3417,7 +3482,9 @@ private:
                 updateProgressTimer();
                 refresh = true;
             }
-            if (!manual && !incoming && !draggingOut && !widgetDrag && !launcherModal && !phonePanel && !trayMenuOpen)
+            if (!manual && !incoming && !draggingOut && !widgetDrag && !launcherModal &&
+                !(shelfOpen && phonePanel) && !(controllerOpen && controller.active() && !controllerState.connected()) &&
+                !trayMenuOpen)
                 animateTo(0.0);
             else if (refresh) redraw();
             return 0;
@@ -3430,18 +3497,21 @@ private:
                 if (fullyOpen() && callActive) redraw();
             }
             return 0;
-        case WM_KEYDOWN:
-            if (phonePanel && wp == VK_TAB) {
+        case WM_KEYDOWN: {
+            const auto& share = controllerOpen ? controller : phoneShare;
+            const bool actionsVisible = fullyOpen() && !incoming &&
+                (controllerOpen ? controller.active() : shelfOpen && phonePanel);
+            if (actionsVisible && wp == VK_TAB) {
                 constexpr int count = ARRAYSIZE(phoneButtons);
                 const int step = GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1;
                 int next = phoneFocus < 0 ? (step == 1 ? 0 : count - 1) : (phoneFocus + step) % count;
-                while (!phoneActionAvailable(phoneShare, static_cast<PhoneAction>(next))) next = (next + step) % count;
+                while (!phoneActionAvailable(share, static_cast<PhoneAction>(next))) next = (next + step) % count;
                 phoneFocus = next;
                 redraw();
                 return 0;
             }
-            if (phonePanel && (wp == VK_RETURN || wp == VK_SPACE) && phoneFocus >= 0 &&
-                phoneActionAvailable(phoneShare, static_cast<PhoneAction>(phoneFocus))) {
+            if (actionsVisible && (wp == VK_RETURN || wp == VK_SPACE) && phoneFocus >= 0 &&
+                phoneActionAvailable(share, static_cast<PhoneAction>(phoneFocus))) {
                 if (!(lp & (1L << 30))) runPhoneAction(static_cast<PhoneAction>(phoneFocus));
                 redraw();
                 return 0;
@@ -3451,7 +3521,16 @@ private:
                 return 0;
             }
             break;
+        }
         case WM_TIMER:
+            if (wp == controllerPairTimer) {
+                KillTimer(hwnd, controllerPairTimer);
+                if (controller.expireControllerPairing()) {
+                    endController();
+                    if (controllerOpen) redraw();
+                }
+                return 0;
+            }
             if (wp == trayIconRetryTimer) { updateTrayIcon(); return 0; }
             if (wp == renderRetryTimer) {
                 KillTimer(hwnd, renderRetryTimer);
@@ -3482,7 +3561,7 @@ private:
             if (wp == phoneCopyTimer) {
                 KillTimer(hwnd, phoneCopyTimer);
                 phoneCopy = PhoneCopy::None;
-                if (phonePanel) redraw();
+                if (phonePanel || controllerOpen) redraw();
             }
             if (wp == phoneReceiptTimer) {
                 KillTimer(hwnd, phoneReceiptTimer);
@@ -3543,6 +3622,21 @@ private:
             syncDesktopClock();
             redraw();
             return 0;
+        case PhoneShare::controllerMessage: {
+            controller.addReceived(shelf);
+            const bool connected = controller.controllerOnline();
+            const bool minimize = controllerState.observe(connected);
+            if (connected || !controller.active()) KillTimer(hwnd, controllerPairTimer);
+            if (minimize && goal == 1.0) {
+                if (manual) toggleByKey();
+                else {
+                    track(TME_CANCEL | TME_HOVER);
+                    animateTo(0.0);
+                }
+            }
+            if (controllerOpen || minimize) redraw();
+            return 0;
+        }
         case PhoneShare::receivedMessage: {
             drainPhoneReceived();
             if (!phoneShare.active()) KillTimer(hwnd, phoneShareTimer);
@@ -3634,6 +3728,8 @@ private:
             recorder.stop();
             call.stopPreview();
             phoneShare.stop();
+            KillTimer(hwnd, controllerPairTimer);
+            controller.stop();
             clipboard.cancel();
             lyrics.cancel();
             windowSwitcher.configure(nullptr, WindowSwitcher::Style::Standard);
@@ -3694,6 +3790,7 @@ private:
     Media media;
     CallDevices call;
     bool callOpen{};
+    bool controllerOpen{};
     bool callActive{};
     bool cameraOpen{};
     std::optional<CallDevices::Kind> deviceChooser;
@@ -3718,6 +3815,8 @@ private:
     bool muteDown{};
     FileShelf shelf;
     PhoneShare phoneShare;
+    PhoneShare controller;
+    controller_session::State controllerState;
     bool phonePanel{};
     int phoneFocus{-1};
     PhoneCopy phoneCopy{PhoneCopy::None};

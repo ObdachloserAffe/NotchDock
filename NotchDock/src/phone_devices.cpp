@@ -202,6 +202,8 @@ Result rotateKnown(const Bytes& previous, const Bytes& next, bool confirmed) {
 
 uint32_t port() { return number(L"Port", 0); }
 bool savePort(uint32_t value) { return write(L"Port", REG_DWORD, &value, sizeof(value)); }
+uint32_t controllerPort() { return number(L"ControllerPort", 0); }
+bool saveControllerPort(uint32_t value) { return write(L"ControllerPort", REG_DWORD, &value, sizeof(value)); }
 
 Kind classify(std::string_view agent) {
     if (agent.find("iPhone") != agent.npos) return Kind::IPhone;

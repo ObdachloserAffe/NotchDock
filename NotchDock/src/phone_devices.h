@@ -48,6 +48,8 @@ bool remember(const Bytes& hash, Kind kind);
 Result rotateKnown(const Bytes& hash, const Bytes& next, bool confirmed);
 uint32_t port();
 bool savePort(uint32_t value);
+uint32_t controllerPort();
+bool saveControllerPort(uint32_t value);
 Kind classify(std::string_view agent);
 const wchar_t* name(Kind kind);
 std::wstring lastUsed(uint64_t timestamp);

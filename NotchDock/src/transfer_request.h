@@ -14,6 +14,7 @@ struct Request {
     bool post{};
     std::string_view target, host, origin, cookie, pin, filename, device, remember, agent, body;
     std::optional<uint64_t> contentLength;
+    std::string_view upgrade, connection, socketKey, socketVersion;
 };
 
 inline bool asciiEqual(std::string_view left, std::string_view right) {
@@ -22,6 +23,19 @@ inline bool asciiEqual(std::string_view left, std::string_view right) {
     for (size_t i = 0; i < left.size(); ++i)
         if (lower(left[i]) != lower(right[i])) return false;
     return true;
+}
+
+inline bool headerContains(std::string_view value, std::string_view token) {
+    while (!value.empty()) {
+        const auto comma = value.find(',');
+        auto item = value.substr(0, comma);
+        const auto first = item.find_first_not_of(" \t");
+        const auto last = item.find_last_not_of(" \t");
+        if (first != item.npos && asciiEqual(item.substr(first, last - first + 1), token)) return true;
+        if (comma == value.npos) break;
+        value.remove_prefix(comma + 1);
+    }
+    return false;
 }
 
 inline bool secretMatches(std::string_view supplied, std::string_view expected) {
@@ -54,8 +68,10 @@ inline std::optional<Request> parse(std::string_view bytes) {
     if (!line.ends_with(protocol)) return std::nullopt;
     line.remove_suffix(protocol.size());
     // Routes consist solely of an opaque token and fixed ASCII path segments.
-    if (!line.starts_with('/') ||
-        line.find_first_not_of("/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != line.npos)
+    constexpr std::string_view manifest = "/manifest.webmanifest";
+    const auto checkedPath = line.ends_with(manifest) ? line.substr(0, line.size() - manifest.size()) : line;
+    if (!checkedPath.starts_with('/') ||
+        checkedPath.find_first_not_of("/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != line.npos)
         return std::nullopt;
     request.target = line;
 
@@ -88,6 +104,10 @@ inline std::optional<Request> parse(std::string_view bytes) {
                        asciiEqual(name, "x-notchdock-device") ? &request.device :
                        asciiEqual(name, "x-notchdock-remember") ? &request.remember :
                        asciiEqual(name, "user-agent") ? &request.agent :
+                       asciiEqual(name, "upgrade") ? &request.upgrade :
+                       asciiEqual(name, "connection") ? &request.connection :
+                       asciiEqual(name, "sec-websocket-key") ? &request.socketKey :
+                       asciiEqual(name, "sec-websocket-version") ? &request.socketVersion :
                        asciiEqual(name, "x-notchdock-filename") ? &request.filename : nullptr;
         if (output) {
             if ((value.empty() && output != &request.agent) ||

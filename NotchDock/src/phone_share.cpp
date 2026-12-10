@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <iphlpapi.h>
 #include <bcrypt.h>
 
@@ -7,6 +8,10 @@
 #include <shellapi.h>
 #include "phone_devices.h"
 #include "phone_web.h"
+#include "controller_socket.h"
+#include "controller_session.h"
+#include "controller_trackpad.h"
+#include "controller_web.h"
 #include "phone_security.h"
 #include "diagnostics.h"
 #include "transfer_address.h"
@@ -180,20 +185,22 @@ std::string qrToken() {
     return result;
 }
 
-bool bindSession(SOCKET listener, sockaddr_in& endpoint) {
+bool bindSession(SOCKET listener, sockaddr_in& endpoint, bool controller) {
     constexpr uint32_t first = 49152, count = 16384;
-    const uint32_t stored = phone_devices::port();
+    const uint32_t stored = controller ? phone_devices::controllerPort() : phone_devices::port();
+    const uint32_t other = controller ? phone_devices::port() : phone_devices::controllerPort();
     for (unsigned attempt = 0; attempt < 32; ++attempt) {
         uint32_t port = stored;
-        if (attempt || port < first || port >= first + count) {
+        if (attempt || port == other || port < first || port >= first + count) {
             uint16_t random{};
             if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&random), sizeof(random),
                                 BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return false;
             port = first + random % count;
         }
+        if (port == other) continue;
         endpoint.sin_port = htons(static_cast<uint16_t>(port));
         if (bind(listener, reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) == 0)
-            return port == stored || phone_devices::savePort(port);
+            return port == stored || (controller ? phone_devices::saveControllerPort(port) : phone_devices::savePort(port));
         const auto error = WSAGetLastError();
         if (error != WSAEADDRINUSE && error != WSAEACCES) return false;
     }
@@ -224,6 +231,10 @@ struct PhoneShare::State {
     std::mutex peerLock;
     std::wstring shownPeer;
     std::string path, authority, origin, pin, browserToken;
+    bool controller{};
+    std::atomic_bool controllerConnected{};
+    controller_session::Pairing controllerPairing;
+    std::atomic<controller_input::Client> controllerClient{};
     std::wstring shownPin;
     Clock::time_point expires{};
     uint32_t pairedAddress{};
@@ -236,23 +247,27 @@ struct PhoneShare::State {
     std::atomic_bool markingFailed{};
     std::vector<File> files;
     HWND owner{};
+    UINT notification{PhoneShare::receivedMessage};
     std::wstring receiveFolder;
     bool customDestination{};
     std::mutex receivedLock;
     std::mutex connectionLock;
     SOCKET connection{INVALID_SOCKET};
+    SOCKET controllerConnection{INVALID_SOCKET};
     std::atomic_bool finished{};
     std::atomic_bool addressLost{};
     std::vector<std::wstring> received;
     uint64_t transferredBytes{};
     size_t transferredFiles{};
     std::jthread worker;
+    std::jthread controllerWorker;
     transfer_tls::HandshakeBudget handshakes;
 
     void interrupt() {
         SetEvent(closing);
         const std::lock_guard lock(connectionLock);
         if (connection != INVALID_SOCKET) shutdown(connection, SD_BOTH);
+        if (controllerConnection != INVALID_SOCKET) shutdown(controllerConnection, SD_BOTH);
     }
 
     void requestStop() {
@@ -271,7 +286,7 @@ struct PhoneShare::State {
             (row->DadState == IpDadStatePreferred || row->DadState == IpDadStateDeprecated)) return;
         if (self.addressLost.exchange(true)) return;
         self.interrupt();
-        PostMessageW(self.owner, PhoneShare::receivedMessage, 0, 0);
+        PostMessageW(self.owner, self.notification, 0, 0);
     }
 
     void monitorNetwork(std::stop_token stop) {
@@ -285,7 +300,7 @@ struct PhoneShare::State {
             if (phone_security::changed(network, phone_security::category(address.interfaceId.Value))) {
                 networkLost = true;
                 interrupt();
-                PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+                PostMessageW(owner, notification, 0, 0);
                 break;
             }
         }
@@ -445,7 +460,7 @@ struct PhoneShare::State {
             diagnostics::log(diagnostics::Event::TransferMarker, diagnostics::Domain::Win32,
                              markingError ? markingError : ERROR_WRITE_FAULT);
             markingFailed = true;
-            PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+            PostMessageW(owner, notification, 0, 0);
             return reply("422 Unprocessable Content");
         }
         if (stop.stop_requested() || addressLost || networkLost || Clock::now() >= expires) {
@@ -465,7 +480,7 @@ struct PhoneShare::State {
         ++transferredFiles;
         transferredBytes += size;
         transferred = true;
-        PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+        PostMessageW(owner, notification, 0, 0);
         reply("201 Created");
     }
 
@@ -474,13 +489,13 @@ struct PhoneShare::State {
         prompt = static_cast<int>(action);
         const HANDLE events[]{closing, decision};
         const auto limit = std::min(expires, Clock::now() + std::chrono::seconds(25));
-        if (PostMessageW(owner, PhoneShare::receivedMessage, 0, 0)) {
+        if (PostMessageW(owner, notification, 0, 0)) {
             const auto time = std::chrono::ceil<std::chrono::milliseconds>(limit - Clock::now()).count();
             if (time > 0) WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, static_cast<DWORD>(time));
         }
         const bool allow = prompt.exchange(0) == acceptedDecision && !stop.stop_requested() &&
             !addressLost && !networkLost && Clock::now() < limit;
-        PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+        PostMessageW(owner, notification, 0, 0);
         return allow;
     }
 
@@ -488,14 +503,15 @@ struct PhoneShare::State {
         if (stop.stop_requested() || addressLost || networkLost || Clock::now() >= expires) return;
         pairedAddress = peer;
         paired = true;
-        PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+        PostMessageW(owner, notification, 0, 0);
         stream.write( headers(device.empty() ? "204 No Content" : "200 OK", "text/plain", device.size()) +
             "Set-Cookie: nd_session=" + browserToken + "; Path=" + path +
-            "; Secure; HttpOnly; SameSite=Strict; Max-Age=" + std::to_string(phone_security::limits(strictMode).minutes * 60) +
+            "; Secure; HttpOnly; SameSite=Strict" +
+            (controller ? std::string{} : "; Max-Age=" + std::to_string(phone_security::limits(strictMode).minutes * 60)) +
             "\r\n\r\n" + device);
     }
 
-    void request(transfer_tls::Stream& stream, uint32_t peer, std::stop_token stop) {
+    void request(transfer_tls::Stream& stream, uint32_t peer, std::stop_token stop, bool& websocket) {
         std::array<char, transfer_request::maxHeaderBytes> buffer{};
         size_t used{};
         const auto deadline = std::min(expires, Clock::now() + std::chrono::seconds(3));
@@ -518,10 +534,11 @@ struct PhoneShare::State {
         if (url.size() < path.size() || !transfer_request::secretMatches(url.substr(0, path.size()), path) ||
             (url.size() > path.size() && url[path.size()] != '/'))
             return reply(stream, "404 Not Found", "Freigabe nicht gefunden.", stop);
-        if (!transfer_address::matchesOrigin(request->host, request->origin, post, authority, origin))
+        const auto route = url.substr(path.size());
+        const bool upgrading = controller && route == "/controller-socket";
+        if (!transfer_address::matchesOrigin(request->host, request->origin, post || upgrading, authority, origin))
             return reply(stream, "403 Forbidden", "Anfrage stammt nicht von dieser Freigabeseite.", stop);
 
-        const auto route = url.substr(path.size());
         if (post && (route == "/pair" || route == "/device")) {
             if (request->contentLength.value_or(0) != 0)
                 return reply(stream, "400 Bad Request", "Ungueltige HTTP-Anfrage.", stop);
@@ -533,7 +550,7 @@ struct PhoneShare::State {
                 attempts.fail();
                 if (attempts.failures >= maximum) {
                     pairingLocked = true;
-                    PostMessageW(owner, PhoneShare::receivedMessage, 0, 0);
+                    PostMessageW(owner, notification, 0, 0);
                     return reply(stream, "429 Too Many Requests", "Kopplung gesperrt. Am PC eine neue Freigabe starten.", stop);
                 }
                 reply(stream, device ? "401 Unauthorized" : "403 Forbidden",
@@ -577,6 +594,7 @@ struct PhoneShare::State {
                 }
                 if (!phone_security::mayAuthorize(true, pinValid, confirm(PhoneShare::Approval::Strict, stop)))
                     return reply(stream, "403 Forbidden", "Am PC nicht zugelassen.", stop);
+                if (controller) connectedKind = static_cast<int>(phone_devices::classify(request->agent));
                 return authorize(stream, peer, stop);
             }
             const bool optedIn = request->remember == "1";
@@ -607,6 +625,48 @@ struct PhoneShare::State {
         }
         if (authorized && connectedDevice && !phone_devices::known(*connectedDevice))
             return reply(stream, "403 Forbidden", "Ger\xC3\xA4t nicht mehr zugelassen. Am PC eine neue Freigabe starten.", stop);
+        if (controller && route == "") {
+            stream.write(headers("302 Found", "text/plain", 0) + "Location: " + path + "/\r\n\r\n");
+            return;
+        }
+        if (controller && !post && (route == "/manifest.webmanifest" || route == "/controller-icon")) {
+            const bool manifest = route == "/manifest.webmanifest";
+            const auto asset = manifest ? controller_web::manifest : controller_web::icon;
+            stream.write(headers("200 OK", manifest ? "application/manifest+json" : "image/svg+xml", asset.size()) +
+                         "\r\n" + std::string(asset));
+            return;
+        }
+        if (controller && !post && authorized) {
+            if (upgrading) {
+                if (!transfer_request::asciiEqual(request->upgrade, "websocket") ||
+                    !transfer_request::headerContains(request->connection, "upgrade") || request->socketVersion != "13")
+                    return reply(stream, "400 Bad Request", "WebSocket erforderlich.", stop);
+                bool busy;
+                {
+                    const std::lock_guard lock(connectionLock);
+                    busy = controllerConnection != INVALID_SOCKET;
+                }
+                if (busy) return reply(stream, "409 Conflict", "Der Controller ist bereits verbunden.", stop);
+                websocket = controller_socket::accept(stream, request->socketKey);
+                return;
+            }
+            if (route == "/") {
+                const auto nonce = token();
+                if (nonce.empty()) return reply(stream, "503 Service Unavailable", "Freigabe nicht verfuegbar.", stop);
+                std::string body(controller_web::pageStart);
+                body += "<script nonce=\"" + nonce + "\">";
+                body += controller_web::trackpadScript;
+                body += controller_web::script;
+                body += "</script></body></html>";
+                stream.write(headers("200 OK", "text/html; charset=utf-8", body.size()) +
+                    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; "
+                    "connect-src " + origin + " wss://" + authority + "; manifest-src 'self'; img-src 'self'; "
+                    "script-src 'nonce-" + nonce + "'\r\n\r\n" + body);
+                return;
+            }
+        }
+        if (controller && route != "/")
+            return reply(stream, "404 Not Found", "Ziel nicht gefunden.", stop);
         if (post) {
             if (!authorized) return reply(stream, "403 Forbidden", "Zuerst den Browser koppeln.", stop);
             if (url == path + "/upload")
@@ -618,6 +678,16 @@ struct PhoneShare::State {
             const auto nonce = token();
             if (nonce.empty()) return reply(stream, "503 Service Unavailable", "Freigabe nicht verfuegbar.", stop);
             std::string body(phone_web::pageStart);
+            if (controller) {
+                body.replace(body.find("<h1>Handy-Transfer</h1>"), sizeof("<h1>Handy-Transfer</h1>") - 1,
+                    "<h1>NotchDock Controller</h1>");
+                body.insert(body.find("</head>"),
+                    "<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">"
+                    "<link rel=\"manifest\" href=\"manifest.webmanifest\">"
+                    "<link rel=\"apple-touch-icon\" href=\"controller-icon\">");
+                body += "<p class=muted>F&uuml;r Vollbild zuerst zum Home-Bildschirm hinzuf&uuml;gen, "
+                        "dann dort &ouml;ffnen und koppeln.</p>";
+            }
             body += authorized ? "<p class=muted>Verbunden mit deinem PC</p></header>" : "</header>";
             if (!authorized) {
                 const bool remembering = !strictMode && phone_devices::preferences().remember;
@@ -682,7 +752,7 @@ struct PhoneShare::State {
                 "</details></main></body></html>";
             stream.write( headers("200 OK", "text/html; charset=utf-8", body.size()) +
                 "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
-                "frame-ancestors 'none'; form-action 'none'; connect-src 'self'; script-src 'nonce-" + nonce +
+                "frame-ancestors 'none'; form-action 'none'; connect-src 'self'; manifest-src 'self'; img-src 'self'; script-src 'nonce-" + nonce +
                 "'\r\n\r\n" + body);
             return;
         }
@@ -699,15 +769,42 @@ struct PhoneShare::State {
         stream.write( headers("404 Not Found", "text/plain", 0) + "\r\n");
     }
 
+    void serveController(std::unique_ptr<transfer_tls::Stream> stream, SOCKET client, std::stop_token stop) {
+        if (controllerWorker.joinable()) controllerWorker.join();
+        const std::lock_guard lock(connectionLock);
+        controllerWorker = std::jthread([this, stream = std::move(stream), client, stop] {
+            try {
+                controller_socket::run(*stream, stop, expires, [&](bool connected, controller_input::Client device) {
+                    if (connected && !controllerPairing.connect()) return false;
+                    controllerClient = device;
+                    controllerConnected = connected;
+                    if (!connected) interrupt();
+                    PostMessageW(owner, notification, 0, 0);
+                    return true;
+                });
+                stream->close();
+            } catch (...) {
+                diagnostics::log(diagnostics::Event::TransferWorker, diagnostics::Domain::Internal, 2);
+            }
+            const std::lock_guard lock(connectionLock);
+            controllerConnection = INVALID_SOCKET;
+            closesocket(client);
+        });
+        controllerConnection = client;
+        connection = INVALID_SOCKET;
+        if (stop.stop_requested() || addressLost || networkLost) shutdown(client, SD_BOTH);
+    }
+
     void serve(std::stop_token stop) {
         const HANDLE events[]{closing, ready};
         while (!stop.stop_requested() && Clock::now() < expires) {
-            const auto wait = std::chrono::ceil<std::chrono::milliseconds>(expires - Clock::now()).count();
-            if (wait <= 0 || WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE,
-                    static_cast<DWORD>(wait)) != WAIT_OBJECT_0 + 1) return;
+            const auto wait = controller ? INFINITE : static_cast<DWORD>(
+                std::max<int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(expires - Clock::now()).count()));
+            if (!wait || WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, wait) != WAIT_OBJECT_0 + 1) return;
             WSANETWORKEVENTS eventsReady{};
             if (WSAEnumNetworkEvents(listener, ready, &eventsReady) == SOCKET_ERROR) return;
-            while (!stop.stop_requested() && !addressLost && Clock::now() < expires) {
+            while (!stop.stop_requested() && !addressLost && Clock::now() < expires &&
+                   WaitForSingleObject(closing, 0) == WAIT_TIMEOUT) {
                 sockaddr_in peer{};
                 int length = sizeof(peer);
                 const SOCKET client = accept(listener, reinterpret_cast<sockaddr*>(&peer), &length);
@@ -717,6 +814,7 @@ struct PhoneShare::State {
                     connection = client;
                 }
                 const auto local = ntohl(address.endpoint.sin_addr.s_addr);
+                bool handedOff{};
                 if (!addressLost && !networkLost &&
                     phone_security::peerAllowed(strictMode, paired, pairedAddress, peer.sin_addr.s_addr) &&
                     transfer_address::peerAllowed(local, ntohl(peer.sin_addr.s_addr), address.prefix)) {
@@ -724,19 +822,31 @@ struct PhoneShare::State {
                         try {
                             const auto peerAddress = peer.sin_addr.s_addr;
                             if (handshakes.allows(peerAddress, Clock::now())) {
-                                transfer_tls::Stream stream(client, stop, expires);
-                                const auto result = stream.accept(tls->credentials(), transfer_tls::handshakeTimeout, authority);
+                                auto stream = std::make_unique<transfer_tls::Stream>(client, stop, expires);
+                                const auto result = stream->accept(tls->credentials(), transfer_tls::handshakeTimeout, authority);
                                 handshakes.record(peerAddress, Clock::now(), result);
                                 if (result == transfer_tls::HandshakeResult::Accepted) {
-                                    request(stream, peerAddress, stop);
-                                    stream.close();
+                                    bool websocket{};
+                                    if (controller) {
+                                        // Keep an idle controller connected even when the browser suspends JavaScript.
+                                        tcp_keepalive keepAlive{1, 30000, 3000};
+                                        DWORD written{};
+                                        if (WSAIoctl(client, SIO_KEEPALIVE_VALS, &keepAlive, sizeof(keepAlive),
+                                                     nullptr, 0, &written, nullptr, nullptr) == SOCKET_ERROR) {
+                                            reply(*stream, "503 Service Unavailable", "Controller nicht verfuegbar.", stop);
+                                        } else request(*stream, peerAddress, stop, websocket);
+                                    } else request(*stream, peerAddress, stop, websocket);
+                                    if (websocket) {
+                                        serveController(std::move(stream), client, stop);
+                                        handedOff = true;
+                                    } else stream->close();
                                 }
                             }
                         }
                         catch (...) { diagnostics::log(diagnostics::Event::TransferRequest, diagnostics::Domain::Internal, 1); }
                     }
                 }
-                {
+                if (!handedOff) {
                     const std::lock_guard lock(connectionLock);
                     connection = INVALID_SOCKET;
                     closesocket(client);
@@ -823,8 +933,16 @@ PhoneShare::DisplayStatus PhoneShare::displayStatus() const {
     if (state->markingFailed) return {Kind::Error, L"Datei ohne Herkunftsschutz verworfen."};
     if (state->paired) {
         const int kind = state->connectedKind.load();
-        return {Kind::Connected, kind < 0 ? L"Handy verbunden" :
-            std::wstring(phone_devices::name(static_cast<phone_devices::Kind>(kind))) + L" verbunden"};
+        if (state->controller) {
+            const auto client = state->controllerClient.load();
+            const auto* label = client == controller_input::Client::IPad ? L"iPad" :
+                client == controller_input::Client::IPhone || kind == static_cast<int>(phone_devices::Kind::IPhone) ?
+                L"iPhone" : L"Browser";
+            return {Kind::Connected, std::wstring(label) +
+                (state->controllerConnected ? L" steuert den PC" : L" gekoppelt")};
+        }
+        const auto name = kind < 0 ? L"Handy" : phone_devices::name(static_cast<phone_devices::Kind>(kind));
+        return {Kind::Connected, std::wstring(name) + L" verbunden"};
     }
     if (state->pairingLocked) return {Kind::Locked, L"Kopplung gesperrt"};
     return {Kind::Pin, state->shownPin};
@@ -845,6 +963,13 @@ void PhoneShare::decide(bool allow) {
 bool PhoneShare::connected() const {
     return state && state->paired;
 }
+bool PhoneShare::controllerOnline() const {
+    return state && state->controllerConnected;
+}
+
+bool PhoneShare::expireControllerPairing() {
+    return state && state->controller && state->controllerPairing.expire();
+}
 
 std::wstring_view PhoneShare::fingerprint() const {
     return state ? std::wstring_view(state->shownFingerprint) : std::wstring_view{};
@@ -858,15 +983,19 @@ std::wstring PhoneShare::peerLabel() const {
     return state->shownPeer;
 }
 
-bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder, bool publicPermission) {
+bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& receiveFolder, bool publicPermission,
+                       bool controller) {
     const bool previouslyAsked = askPublic;
     stop();
+    wantsController = controller;
     failure.clear();
     if (std::ranges::any_of(stopping, [](const auto& session) { return !session->finished.load(); })) {
         failure = L"Vorherige Freigabe endet noch.";
         return false;
     }
     auto pending = std::make_unique<State>();
+    pending->controller = controller;
+    if (controller) pending->notification = controllerMessage;
     pending->owner = owner;
     pending->customDestination = !receiveFolder.empty();
     WSADATA winsock{};
@@ -878,6 +1007,11 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
     }
     const auto policy = phone_security::load();
     pending->network = phone_security::category(pending->address.interfaceId.Value);
+    if (controller && pending->network != phone_security::Network::Private &&
+        pending->network != phone_security::Network::Domain) {
+        failure = L"Controller ben\u00F6tigt ein privates Netz.";
+        return false;
+    }
     const bool allowedOnce = publicPermission && previouslyAsked &&
         askedAdapter == pending->address.interfaceId.Value &&
         askedAddress == pending->address.endpoint.sin_addr.s_addr;
@@ -890,7 +1024,7 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
         failure = L"\u00D6ffentliches oder unbekanntes Netz. Handy-Transfer ist gesperrt.";
         return false;
     }
-    pending->strictMode = action == phone_security::Action::Strict;
+    pending->strictMode = controller || action == phone_security::Action::Strict;
     pending->allowAllTypes = policy.allTypes && !pending->strictMode;
     failure = L"Freigabe konnte nicht starten.";
     auto& endpoint = pending->address.endpoint;
@@ -910,7 +1044,7 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
     const BOOL exclusive = TRUE;
     if (setsockopt(pending->listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                    reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0 ||
-        !bindSession(pending->listener, endpoint) ||
+        !bindSession(pending->listener, endpoint, controller) ||
         WSAEventSelect(pending->listener, pending->ready, FD_ACCEPT) != 0 ||
         listen(pending->listener, SOMAXCONN) != 0) return false;
     char host[INET_ADDRSTRLEN]{};
@@ -927,7 +1061,7 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
         failure = L"Netzwerkadresse nicht verf\u00FCgbar.";
         return false;
     }
-    pending->expires = Clock::now() + std::chrono::minutes(limits.minutes);
+    pending->expires = controller ? Clock::time_point::max() : Clock::now() + std::chrono::minutes(limits.minutes);
     pending->path = "/" + secret;
     const auto link = transfer_address::httpsLink(pending->authority, secret);
     pending->shownUrl.assign(link.begin(), link.end());
@@ -936,17 +1070,21 @@ bool PhoneShare::start(const FileShelf& shelf, HWND owner, const std::wstring& r
         pending->worker = std::jthread([server = pending.get(), snapshot = shelf.entries(), receiveFolder](std::stop_token stop) {
             try {
                 if (!stop.stop_requested()) {
-                    server->receiveFolder = receiveDirectory(receiveFolder);
-                    server->addFiles(snapshot, stop);
+                    if (!server->controller) {
+                        server->receiveFolder = receiveDirectory(receiveFolder);
+                        server->addFiles(snapshot, stop);
+                    }
                     std::jthread monitor([server](std::stop_token watch) { server->monitorNetwork(watch); });
                     server->serve(stop);
-                    SetEvent(server->closing);
+                    server->interrupt();
                 }
             } catch (...) { diagnostics::log(diagnostics::Event::TransferWorker, diagnostics::Domain::Internal, 1); }
+            server->interrupt();
+            if (server->controllerWorker.joinable()) server->controllerWorker.join();
             closesocket(std::exchange(server->listener, INVALID_SOCKET));
             server->tls.reset();
             server->finished = true;
-            PostMessageW(server->owner, PhoneShare::receivedMessage, 0, 0);
+            PostMessageW(server->owner, server->notification, 0, 0);
         });
     } catch (...) {
         return false;

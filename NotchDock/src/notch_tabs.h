@@ -5,7 +5,7 @@
 
 namespace notch_tabs {
 
-enum class Tab { Media, Shelf, Clipboard, Widgets, Controls, Launcher, Call };
+enum class Tab { Media, Shelf, Clipboard, Widgets, Controls, Launcher, Call, Controller };
 
 class Transition {
 public:

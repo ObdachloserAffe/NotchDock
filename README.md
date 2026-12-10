@@ -6,6 +6,7 @@ NotchDock bündelt Medien, Dateien und Schnellzugriffe in einer interaktiven Lei
 
 - **Medien** mit Albumcover, Wiedergabesteuerung, Spulen und synchronisierten Songtexten, sofern verfügbar.
 - **Dateiablage und Handy-Transfer** per Drag-and-drop und QR-Code. Dateien lassen sich in beide Richtungen übertragen.
+- **Controller** mit Zeichenfläche und Trackpad für iPad und iPhone im lokalen Netz.
 - **Zwischenablage-Verlauf** für Texte, Links, Bilder und Dateien mit Vorschau und Wiederherstellung.
 - **Desktop-Werkzeuge** mit Widgets, Fokus-Timer, Uhr, Schnellsteuerung, Mikrofon-Stummschaltung und Kameravorschau.
 - **Launcher und Aufnahme** mit eigenen App-Verknüpfungen, Screenshots, Ausschnitten und MP4-Bildschirmaufnahme mit Mauszeiger.
@@ -34,6 +35,10 @@ Die Einstellungen öffnen sich fest zentriert auf dem Hauptmonitor. Schließen g
 Für ein **Update** führst du das neuere Setup aus. Zum **Deinstallieren** öffnest du in den Windows-Einstellungen die App-Liste und wählst bei **NotchDock** die Option **Deinstallieren**. Der zugehörige Autostart-Eintrag wird dabei entfernt. Auf Wunsch kannst du die gespeicherten Einstellungen, angehefteten Apps, Launcher-Verknüpfungen und gekoppelten Geräte ebenfalls löschen.
 
 ## Netzwerk, Songtexte und Geräte
+
+Im eigenen Tab **Controller** auf **Controller koppeln** klicken, den QR-Code öffnen und die Zertifikatdetails wie beim Transfer vergleichen. Für die Vollbildansicht die Seite vor dem Koppeln zum Home-Bildschirm hinzufügen und von dort öffnen. Danach den achtstelligen Code eingeben und am PC **PC steuern** bestätigen. Sobald das Gerät verbunden ist, klappt die Notch ein. Die Verbindung bleibt beim Wechseln der Tabs aktiv. Mit **Trennen** am PC oder Mobilgerät wird die Sitzung beendet. Eine neue Sitzung braucht einen neuen QR-Link. Stiftdruck und Neigung werden im Browser erfasst. Windows erhält Mauseingaben.
+
+Im **Trackpad** bewegt ein Finger den Zeiger, ein kurzes Tippen klickt, und zwei Finger scrollen horizontal oder vertikal. Unter **DPI** lässt sich die Zeigergeschwindigkeit einstellen. Der Browser merkt sich den Wert für dieselbe PC-Adresse und denselben Port.
 
 - **Handy-Transfer.** Öffne **Ablage → Handy-Transfer** und scanne den neuen QR-Code. Im normalen Modus verwendet die erste Kopplung einen sechsstelligen Code. Eine gemerkte Browser-Kopplung kann diese Eingabe später überspringen. In öffentlichen oder unbekannten Netzen fragt NotchDock standardmäßig nach. Eine einmalige Freigabe startet den strengen Modus mit achtstelliger PIN, Bestätigung am PC und genau einer Datei. Unter **Einstellungen → Transfer-Schutz** kannst du öffentliche Netze immer sperren oder den strengen Modus auch zu Hause einschalten. Empfangene Dateien landen im Unterordner **Eingang** deines Zielordners, standardmäßig in `Downloads\NotchDock\Eingang`. **Eingangsordner öffnen** öffnet den konfigurierten Ordner direkt aus dem QR-Popup. Ausführbare und skriptfähige Dateitypen sind standardmäßig gesperrt.
 - **Zertifikat prüfen.** Jede Freigabe nutzt HTTPS mit einem eigenen Zertifikat. Öffne am Handy die Zertifikatdetails des Browsers. Vergleiche vor der PIN-Eingabe die **ersten 12 Hex-Zeichen des SHA-256-Fingerabdrucks** mit der Anzeige im QR-Popup. Leerzeichen und Doppelpunkte kannst du ignorieren. Brich ab, wenn die Details fehlen oder die Zeichen abweichen. Wenn sie übereinstimmen, kannst du die Zertifikatwarnung bestätigen, sofern dein Browser das erlaubt. Unterwegs empfiehlt sich ein eigener Handy-Hotspot.

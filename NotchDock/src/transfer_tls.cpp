@@ -262,8 +262,10 @@ void HandshakeBudget::record(uint32_t peer, Clock::time_point now, HandshakeResu
 bool Stream::wait(bool writing, Clock::time_point limit, bool* timedOut) const {
     const auto deadline = std::min(expires, limit);
     while (!stop.stop_requested()) {
-        const auto remaining = std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now()).count();
-        if (remaining <= 0) {
+        const bool bounded = deadline != Clock::time_point::max();
+        const auto remaining = bounded ?
+            std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now()).count() : 0;
+        if (bounded && remaining <= 0) {
             if (timedOut) *timedOut = true;
             return false;
         }
@@ -271,7 +273,8 @@ bool Stream::wait(bool writing, Clock::time_point limit, bool* timedOut) const {
         FD_ZERO(&sockets);
         FD_SET(socket, &sockets);
         timeval timeout{static_cast<long>(remaining / 1000000), static_cast<long>(remaining % 1000000)};
-        const int ready = select(0, writing ? nullptr : &sockets, writing ? &sockets : nullptr, nullptr, &timeout);
+        const int ready = select(0, writing ? nullptr : &sockets, writing ? &sockets : nullptr, nullptr,
+                                 bounded ? &timeout : nullptr);
         if (ready != SOCKET_ERROR) {
             if (timedOut) *timedOut = ready == 0;
             return ready > 0 && !stop.stop_requested();

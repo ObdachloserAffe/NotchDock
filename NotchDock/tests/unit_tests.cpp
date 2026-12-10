@@ -2,6 +2,8 @@
 #include <doctest/doctest.h>
 
 #include "clipboard_budget.h"
+#include "controller_input.h"
+#include "controller_session.h"
 #include "clock_glyphs.h"
 #include "dock_recovery.h"
 #include "tray_flyout.h"
@@ -25,6 +27,71 @@
 #include <mutex>
 #include <numbers>
 #include <random>
+
+TEST_CASE("Controller decodes pen metadata and maps normalized positions") {
+    using namespace controller_input;
+    const auto event = parse("pointer down pen 0.5 1 0.8 -42 12");
+    REQUIRE(event);
+    CHECK(event->type == Type::Pointer);
+    CHECK(event->device == Device::Pen);
+    CHECK(event->phase == Phase::Down);
+    CHECK(event->pressure == doctest::Approx(0.8));
+    CHECK(event->tiltX == -42);
+    CHECK(event->tiltY == 12);
+    CHECK(absolute(event->x) == 32768);
+    CHECK(absolute(event->y) == 65535);
+    CHECK(absolute(0) == 0);
+    CHECK_FALSE(parse("pointer move pen 0 0 NaN 0 0"));
+    CHECK_FALSE(parse("pointer move touch 0 0 0 91 0"));
+    CHECK_FALSE(parse("move_abs -0.1 0.25"));
+    CHECK_FALSE(parse("move_rel 121 0"));
+    CHECK_FALSE(parse("button middle up"));
+    CHECK_FALSE(parse("hello ipad unwanted"));
+    CHECK(parse("scroll 0 -120").has_value());
+    CHECK(parse("hello ipad")->client == Client::IPad);
+}
+
+TEST_CASE("Controller collapses once and remains connected across view changes") {
+    using notch_tabs::Tab;
+    controller_session::State connection;
+    notch_tabs::Transition views;
+    const ui_motion::Clock::time_point now{};
+    CHECK_FALSE(connection.observe(false));
+    CHECK(views.update(true, Tab::Controller, now) == 1.0f);
+    REQUIRE(connection.observe(true));
+    CHECK(views.update(false, Tab::Controller, now) == 1.0f);
+    CHECK(views.update(true, Tab::Controller, now) == 1.0f);
+    CHECK(views.update(true, Tab::Shelf, now) == doctest::Approx(0.55));
+    CHECK(connection.connected());
+    CHECK_FALSE(connection.observe(true));
+    CHECK_FALSE(connection.observe(false));
+    CHECK_FALSE(connection.connected());
+    CHECK(connection.observe(true));
+}
+
+TEST_CASE("Controller pairing timeout cannot terminate an authenticated connection") {
+    controller_session::Pairing authenticated;
+    CHECK(authenticated.connect());
+    CHECK_FALSE(authenticated.expire());
+    CHECK_FALSE(authenticated.connect());
+    controller_session::Pairing timedOut;
+    CHECK(timedOut.expire());
+    CHECK_FALSE(timedOut.connect());
+}
+
+TEST_CASE("Controller HTTP upgrade recognizes a token list and keeps fixed asset routes") {
+    CHECK(transfer_request::headerContains("keep-alive, Upgrade", "upgrade"));
+    CHECK_FALSE(transfer_request::headerContains("not-upgrade", "upgrade"));
+    const auto request = transfer_request::parse(
+        "GET /abc/controller-socket HTTP/1.1\r\nHost: 192.168.1.1\r\n"
+        "Origin: https://192.168.1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    REQUIRE(request);
+    CHECK(request->socketVersion == "13");
+    CHECK(request->socketKey == "dGhlIHNhbXBsZSBub25jZQ==");
+    CHECK(transfer_request::parse("GET /abc/manifest.webmanifest HTTP/1.1\r\nHost: local\r\n\r\n").has_value());
+    CHECK_FALSE(transfer_request::parse("GET /abc/../manifest.webmanifest HTTP/1.1\r\nHost: local\r\n\r\n"));
+}
 
 TEST_CASE("Lyrics cache retains results and misses but not retryable errors") {
     using Status = Lyrics::Status;
@@ -58,7 +125,7 @@ TEST_CASE("Every Notch tab first opens fully opaque and only an open-tab change 
     using namespace std::chrono_literals;
     using notch_tabs::Tab;
     const ui_motion::Clock::time_point start{};
-    for (const auto first : {Tab::Media, Tab::Shelf, Tab::Clipboard, Tab::Widgets, Tab::Controls, Tab::Launcher, Tab::Call}) {
+    for (const auto first : {Tab::Media, Tab::Shelf, Tab::Clipboard, Tab::Widgets, Tab::Controls, Tab::Launcher, Tab::Call, Tab::Controller}) {
         notch_tabs::Transition state;
         const auto second = first == Tab::Launcher ? Tab::Media : Tab::Launcher;
         CHECK(state.update(false, Tab::Media, start) == 1.0f);
